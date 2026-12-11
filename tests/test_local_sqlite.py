@@ -676,3 +676,46 @@ def test_incremental_embedding_reuse_skips_unchanged_docs_and_reembeds_modified(
     assert len(calls) == 2
     assert len(calls[1]) == 1
     assert "Updated body Beta." in calls[1][0]
+
+
+def test_contentless_fts_omits_duplicate_body_storage(tmp_path):
+    # Derived recall index uses contentless FTS5 and omits redundant raw body columns
+    # since pack compilation hydrates file bytes from disk at compile time.
+    from context_engine.adapters.local_sqlite import _open_readonly
+    cfg = _make_local_cfg(tmp_path)
+    assert cfg.hot_root and cfg.held_root
+    ref = Path(cfg.hot_root) / "reference"
+    ref.mkdir(parents=True)
+    (ref / "doc.md").write_text(
+        f"---\nid: KB-COMPACT\nstatus: stable\ntype: reference-note\n"
+        f"sources:\n  - sha256: {'A' * 64}\n---\n\n# Compact\n\n## Sec\n"
+        + ("compactness token " * 200)
+        + "\n",
+        encoding="utf-8",
+    )
+    held = Path(cfg.held_root)
+    held.mkdir(parents=True, exist_ok=True)
+    (held / "cold.md").write_text("# Cold\n" + ("archival payload " * 400) + "\n", encoding="utf-8")
+
+    adapter = LocalSqliteAdapter(cfg)
+    rx = adapter.reindex(apply=True)
+    assert rx["ok"] is True
+
+    conn = _open_readonly(adapter.db_path, 5000)
+    try:
+        tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "hot_fts_content" not in tables
+        assert "cold_fts_content" not in tables
+        hot_cols = {r[1] for r in conn.execute("PRAGMA table_info(hot_sections)")}
+        cold_cols = {r[1] for r in conn.execute("PRAGMA table_info(cold_docs)")}
+        assert "body" not in hot_cols
+        assert "body" not in cold_cols
+    finally:
+        conn.close()
+
+    rec = adapter.recall("compactness archival", include_cold=True)
+    assert rec["ok"] is True
+    assert len(rec["hot"]) == 1
+    assert len(rec["cold"]) == 1

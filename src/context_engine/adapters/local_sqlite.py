@@ -562,6 +562,8 @@ class LocalSqliteAdapter:
             for coll_name, cold_root in cold_entries:
                 if os.path.isdir(cold_root):
                     cold_docs_count += self._index_cold(conn, coll_name, cold_root)
+            conn.execute("INSERT INTO hot_fts(hot_fts) VALUES('optimize')")
+            conn.execute("INSERT INTO cold_fts(cold_fts) VALUES('optimize')")
 
             model_tag = (
                 self._config.recall.embedding_model
@@ -632,7 +634,6 @@ class LocalSqliteAdapter:
                 doc_id INTEGER NOT NULL REFERENCES hot_docs(doc_id),
                 heading TEXT NOT NULL,
                 section_idx INTEGER NOT NULL,
-                body TEXT NOT NULL,
                 embedding BLOB
             );
             CREATE VIRTUAL TABLE hot_fts USING fts5(
@@ -641,6 +642,7 @@ class LocalSqliteAdapter:
                 aliases,
                 body,
                 domain,
+                content='',
                 tokenize='porter unicode61'
             );
             CREATE TABLE cold_docs (
@@ -651,7 +653,6 @@ class LocalSqliteAdapter:
                 sha256 TEXT NOT NULL,
                 doc_kind TEXT NOT NULL,
                 title TEXT NOT NULL,
-                body TEXT NOT NULL,
                 admissibility TEXT NOT NULL,
                 advisory INTEGER NOT NULL,
                 is_truth_source INTEGER NOT NULL,
@@ -664,6 +665,7 @@ class LocalSqliteAdapter:
                 body,
                 work_unit_id,
                 source_ref,
+                content='',
                 tokenize='porter unicode61'
             );
             """
@@ -803,9 +805,9 @@ class LocalSqliteAdapter:
         for idx_row, row in enumerate(pending_sections):
             doc_id, heading, sec_idx, sec_body, title, aliases_text, domain, _sha = row
             cur_sec = conn.execute(
-                "INSERT INTO hot_sections(doc_id, heading, section_idx, body, embedding) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (doc_id, heading, sec_idx, sec_body, embeddings[idx_row]),
+                "INSERT INTO hot_sections(doc_id, heading, section_idx, embedding) "
+                "VALUES (?, ?, ?, ?)",
+                (doc_id, heading, sec_idx, embeddings[idx_row]),
             )
             section_id = int(cur_sec.lastrowid or 0)
             conn.execute(
@@ -895,8 +897,8 @@ class LocalSqliteAdapter:
 
                 cur = conn.execute(
                     "INSERT INTO cold_docs(collection, rel_path, abs_path, sha256, doc_kind, "
-                    "title, body, admissibility, advisory, is_truth_source, work_unit_id, "
-                    "source_ref, sources_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "title, admissibility, advisory, is_truth_source, work_unit_id, "
+                    "source_ref, sources_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         collection,
                         rel_posix,
@@ -904,7 +906,6 @@ class LocalSqliteAdapter:
                         sha,
                         doc_kind,
                         title,
-                        body,
                         admissibility,
                         advisory,
                         is_truth,
@@ -1131,23 +1132,34 @@ class LocalSqliteAdapter:
             return []
         cold_cap = max(int(self._config.recall.cold_cap), 1)
         fetch_limit = max(cold_cap * 3, 25)
-        rows = conn.execute(
-            """
-            SELECT c.cold_id, c.collection, c.rel_path, c.sha256, c.doc_kind,
-                   c.title, c.advisory, c.is_truth_source, c.work_unit_id, c.source_ref,
-                   bm25(cold_fts, 2.0, 1.0, 1.5, 1.0) AS rank_val
-            FROM cold_fts
-            JOIN cold_docs c ON c.cold_id = cold_fts.rowid
-            WHERE cold_fts MATCH ?
-            ORDER BY rank_val ASC
-            LIMIT ?
-            """,
+        ranked = conn.execute(
+            "SELECT rowid, bm25(cold_fts, 2.0, 1.0, 1.5, 1.0) AS rank_val "
+            "FROM cold_fts WHERE cold_fts MATCH ? "
+            "ORDER BY rank_val ASC LIMIT ?",
             (fts_query, fetch_limit),
         ).fetchall()
+        if not ranked:
+            return []
+
+        cold_ids = [int(r[0]) for r in ranked]
+        placeholders = ",".join("?" for _ in cold_ids)
+        meta_rows = conn.execute(
+            f"""
+            SELECT cold_id, collection, rel_path, sha256, doc_kind,
+                   title, advisory, is_truth_source, work_unit_id, source_ref
+            FROM cold_docs
+            WHERE cold_id IN ({placeholders})
+            """,
+            cold_ids,
+        ).fetchall()
+        by_id = {int(r[0]): r for r in meta_rows}
 
         hot_shas = {str(h.get("sha256", "")).upper() for h in hot_hits if h.get("sha256")}
         hits: list[dict[str, Any]] = []
-        for r in rows:
+        for cid_raw, rank_val in ranked:
+            r = by_id.get(int(cid_raw))
+            if r is None:
+                continue
             sha = str(r[3]).upper()
             if sha in hot_shas:
                 continue
@@ -1157,7 +1169,7 @@ class LocalSqliteAdapter:
             hit: dict[str, Any] = {
                 "path": f"local://{collection}/{rel_path}",
                 "rel_path": rel_path,
-                "score": round(_bm25_to_score(float(r[10])), 6),
+                "score": round(_bm25_to_score(float(rank_val)), 6),
                 "sha256": sha,
                 "title": str(r[5]),
                 "doc_kind": doc_kind,
