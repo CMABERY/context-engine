@@ -191,8 +191,9 @@ def make_runner(qmd: QmdConfig) -> Runner:
 # ---------------------------------------------------------------------------
 
 def recall(query: str, *, qmd: Optional[QmdConfig] = None,
-           runner: Optional[Runner] = None) -> dict:
-    """Run hot query AND cold search; return both as labeled sections.
+           runner: Optional[Runner] = None,
+           include_cold: bool = True) -> dict:
+    """Run hot query and (when ``include_cold`` is True) cold search.
 
     Return shape::
 
@@ -204,11 +205,14 @@ def recall(query: str, *, qmd: Optional[QmdConfig] = None,
     runner = runner or make_runner(qmd)
 
     hot_raw = runner(hot_command(query, qmd))
-    cold_raw = runner(cold_command(query, qmd))
-
     hot_results = parse_results(hot_raw)
-    cold_results = parse_results(cold_raw)
-    unique_cold = _dedup_cold(hot_results, cold_results)[: qmd.cold_cap]
+
+    if include_cold:
+        cold_raw = runner(cold_command(query, qmd))
+        cold_results = parse_results(cold_raw)
+        unique_cold = _dedup_cold(hot_results, cold_results)[: qmd.cold_cap]
+    else:
+        unique_cold = []
 
     tiers: list[str] = []
     if hot_results:

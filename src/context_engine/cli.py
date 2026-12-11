@@ -26,7 +26,7 @@ from typing import Optional
 
 from . import __version__
 from .config import ConfigError, load_or_find, load_project_config, require_configured
-from .models import EngineConfig, PackRequest
+from .models import EngineConfig, PackRequest, validate_admissibility
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -203,12 +203,15 @@ def cmd_pack(args) -> int:
             objective=args.objective or None, max_hot=args.max_hot,
             max_cold=args.max_cold, max_admissibility=args.max_admissibility)
     else:
+        max_adm = validate_admissibility(
+            args.max_admissibility if args.max_admissibility is not None else "internal"
+        )
         request = PackRequest(
             project=args.project or "", role=args.role, task=args.task,
             objective=args.objective or "",
             max_hot=args.max_hot if args.max_hot is not None else 8,
             max_cold=args.max_cold if args.max_cold is not None else 3,
-            max_admissibility=args.max_admissibility or "internal")
+            max_admissibility=max_adm)
     if not request.project:
         print("error: --project is required unless --project-config provides project",
               file=sys.stderr)
@@ -311,9 +314,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--objective", default="")
     p_pack.add_argument("--max-hot", type=int, default=None, dest="max_hot")
     p_pack.add_argument("--max-cold", type=int, default=None, dest="max_cold")
-    p_pack.add_argument("--max-admissibility",
-                        choices=["public", "internal", "private", "proprietary"],
-                        default=None)
+    p_pack.add_argument("--max-admissibility", default=None,
+                        help="public | internal | private | proprietary")
     p_pack.add_argument("--out", help="write the pack to FILE (default: stdout)")
     p_pack.set_defaults(func=cmd_pack)
 

@@ -105,6 +105,26 @@ ADMISSIBILITY_LEVELS: tuple[str, ...] = (
     "public", "internal", "private", "proprietary")
 
 
+def validate_admissibility(value: Any, *, field_name: str = "max_admissibility") -> str:
+    """Strictly validate and normalize an admissibility level.
+
+    Rejects empty strings, non-strings, and values outside
+    ``ADMISSIBILITY_LEVELS`` with :class:`ValueError`.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"invalid {field_name} {value!r}; expected one of: "
+            + ", ".join(ADMISSIBILITY_LEVELS)
+        )
+    level = value.strip().lower()
+    if level not in ADMISSIBILITY_LEVELS:
+        raise ValueError(
+            f"invalid {field_name} {value!r}; expected one of: "
+            + ", ".join(ADMISSIBILITY_LEVELS)
+        )
+    return level
+
+
 def normalize_admissibility(value: str | None, *, default: str = "internal") -> str:
     """Return a normalized admissibility level, defaulting unknowns conservatively."""
     level = str(value or default).strip().lower()
@@ -143,12 +163,29 @@ class QmdConfig:
     json_flag: str = "--json"
     rerank_floor: float = 0.30   # flags "weak" hot hits; does NOT gate cold
     cold_cap: int = 5            # max cold hits surfaced after dedup
+    # Explicit collection-name -> root-directory mapping for live pack hydration.
+    collection_roots: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "QmdConfig":
-        data = data or {}
+        if data is not None and not isinstance(data, dict):
+            raise ValueError(f"qmd config must be a mapping, got {type(data).__name__}")
+        data = dict(data or {})
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        kwargs = {k: v for k, v in data.items() if k in known}
+        if "collection_roots" in kwargs:
+            raw_roots = kwargs["collection_roots"]
+            if raw_roots is None:
+                kwargs["collection_roots"] = {}
+            elif isinstance(raw_roots, dict):
+                kwargs["collection_roots"] = {
+                    str(k): str(v) for k, v in raw_roots.items()
+                }
+            else:
+                raise ValueError(
+                    "qmd.collection_roots must be a mapping of collection -> root path"
+                )
+        return cls(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -311,9 +348,18 @@ class PackDefaults:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "PackDefaults":
-        data = data or {}
+        if data is not None and not isinstance(data, dict):
+            raise ValueError(
+                f"pack defaults must be a mapping, got {type(data).__name__}"
+            )
+        data = dict(data or {})
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        kwargs = {k: v for k, v in data.items() if k in known}
+        if "max_admissibility" in kwargs:
+            kwargs["max_admissibility"] = validate_admissibility(
+                kwargs["max_admissibility"], field_name="max_admissibility"
+            )
+        return cls(**kwargs)
 
     def merged(self, other: "PackDefaults") -> "PackDefaults":
         return PackDefaults(
@@ -334,10 +380,17 @@ class ProjectPackConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "ProjectPackConfig":
+        if data is not None and not isinstance(data, dict):
+            raise ValueError(f"packs config must be a mapping, got {type(data).__name__}")
         data = data or {}
+        raw_roles = data.get("roles")
+        if raw_roles is not None and not isinstance(raw_roles, dict):
+            raise ValueError(
+                f"packs.roles must be a mapping, got {type(raw_roles).__name__}"
+            )
         roles = {
             str(role): PackDefaults.from_dict(value)
-            for role, value in dict(data.get("roles") or {}).items()
+            for role, value in dict(raw_roles or {}).items()
         }
         return cls(defaults=PackDefaults.from_dict(data.get("defaults")), roles=roles)
 
@@ -373,6 +426,15 @@ class ProjectConfig:
         defaults = self.packs.for_role(role)
         resolved_project = project or self.project or self.profile
         resolved_objective = objective if objective is not None else self.objective
+        chosen_admissibility = (
+            max_admissibility
+            if max_admissibility is not None
+            else (
+                defaults.max_admissibility
+                if defaults.max_admissibility is not None
+                else "internal"
+            )
+        )
         return PackRequest(
             project=resolved_project,
             role=role,
@@ -382,8 +444,7 @@ class ProjectConfig:
                 defaults.max_hot if defaults.max_hot is not None else 8),
             max_cold=max_cold if max_cold is not None else (
                 defaults.max_cold if defaults.max_cold is not None else 3),
-            max_admissibility=normalize_admissibility(
-                max_admissibility or defaults.max_admissibility),
+            max_admissibility=validate_admissibility(chosen_admissibility),
             exclusions=list(self.exclusions),
             assumptions=list(self.assumptions),
         )

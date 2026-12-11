@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 
 from ..models import DEFAULT_EXPORT_PREFIXES, DEFAULT_GENERIC_STEMS
-from ..utils import manifests as _manifests
-from ..utils.hashing import sha256_file
+from ._cold_move import (
+    execute_safe_cold_move,
+    has_any_symlink_ancestor,
+    plan_safe_cold_move,
+)
 
 # Trailing version marker: " (N)" just before extension or at end of stem.
 _VERSION_RE = re.compile(r"\s*\(\d+\)$")
@@ -169,6 +171,17 @@ def _common_base(paths: list[str]) -> str:
     return os.path.commonpath(dirs)
 
 
+def _matching_root(path: str, roots_abs: list[str], fallback: str) -> str:
+    ap = os.path.abspath(path)
+    for r in roots_abs:
+        try:
+            if os.path.commonpath([ap, r]) == r:
+                return r
+        except ValueError:
+            continue
+    return fallback
+
+
 def run(roots: list[str], cold_dir: str, manifest_path: str,
         threshold: float = 0.80, apply: bool = False, *,
         export_prefixes: list[str] | None = None,
@@ -177,10 +190,12 @@ def run(roots: list[str], cold_dir: str, manifest_path: str,
     """Scan roots for ``*.md``, find near-dup clusters, plan (or execute) merges.
 
     Dry-run (default) returns the plan and writes nothing. Apply moves losers to
-    ``cold_dir`` (preserving relative structure) and logs each via the manifest.
-    NEVER deletes; only moves. Plan entry: ``{canonical, losers, dst_map}``.
+    ``cold_dir`` (preserving relative structure, never overwriting existing cold
+    files) and logs each via the manifest. NEVER deletes; only moves. Plan entry:
+    ``{canonical, losers, dst_map, skipped}``.
     """
     cold_abs = os.path.abspath(cold_dir)
+    roots_abs = [os.path.abspath(r) for r in roots]
     all_paths = _scan_md(roots)
     if not all_paths:
         return []
@@ -190,16 +205,58 @@ def run(roots: list[str], cold_dir: str, manifest_path: str,
                              generic_stems=generic_stems)
     plan: list[dict] = []
     for cluster in clusters:
-        canonical, losers = pick_canonical(cluster)
+        real_members = [
+            p for p in cluster
+            if not has_any_symlink_ancestor(p, extra_roots=roots_abs)
+        ]
+        sym_members = [
+            p for p in cluster
+            if has_any_symlink_ancestor(p, extra_roots=roots_abs)
+        ]
+        if not real_members:
+            # All cluster members are symlinks -> never move any; skip all.
+            plan.append({
+                "canonical": cluster[0],
+                "losers": list(sym_members),
+                "dst_map": {},
+                "skipped": [
+                    {"src": os.path.abspath(p), "reason": "symlink"}
+                    for p in sym_members
+                ],
+            })
+            continue
+        canonical, real_losers = pick_canonical(real_members)
+        losers = sorted(real_losers + sym_members)
         dst_map: dict[str, str] = {}
+        skipped: list[dict] = []
         for loser in losers:
             loser_abs = os.path.abspath(loser)
             try:
                 rel = os.path.relpath(loser_abs, base)
             except ValueError:
                 rel = os.path.basename(loser_abs)
-            dst_map[loser] = os.path.join(cold_abs, rel)
-        plan.append({"canonical": canonical, "losers": losers, "dst_map": dst_map})
+            planned_dst = os.path.join(cold_abs, rel)
+            src_root = _matching_root(loser_abs, roots_abs, base)
+            if not apply:
+                check = plan_safe_cold_move(
+                    loser_abs,
+                    src_root=src_root,
+                    cold_root=cold_abs,
+                    dst=planned_dst,
+                    extra_symlink_roots=roots_abs,
+                )
+                if check["action"] == "skip":
+                    skipped.append({"src": check["src"], "reason": check["reason"]})
+                else:
+                    dst_map[loser] = check["dst"]
+            else:
+                dst_map[loser] = planned_dst
+        plan.append({
+            "canonical": canonical,
+            "losers": losers,
+            "dst_map": dst_map,
+            "skipped": skipped,
+        })
 
     if not apply:
         return plan
@@ -207,20 +264,25 @@ def run(roots: list[str], cold_dir: str, manifest_path: str,
     for entry in plan:
         canonical = entry["canonical"]
         for loser in entry["losers"]:
-            dst = entry["dst_map"][loser]
+            if loser not in entry["dst_map"]:
+                continue
+            planned_dst = entry["dst_map"][loser]
             loser_abs = os.path.abspath(loser)
-            try:
-                size_bytes = os.path.getsize(loser_abs)
-                sha = sha256_file(loser_abs)
-            except OSError:
-                size_bytes = 0
-                sha = ""
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.move(loser_abs, dst)
-            _manifests.append(
-                manifest_path, op="move", src_abs=loser_abs, dst_abs=dst,
-                sha256=sha, size_bytes=size_bytes,
+            src_root = _matching_root(loser_abs, roots_abs, base)
+            res = execute_safe_cold_move(
+                loser_abs,
+                src_root=src_root,
+                cold_root=cold_abs,
+                dst=planned_dst,
+                manifest_path=manifest_path,
                 reason=f"near-dup-merge; keeper={canonical}",
-                stage="neardup", reversible=True, path_style=path_style,
+                stage="neardup",
+                path_style=path_style,
+                extra_symlink_roots=roots_abs,
             )
+            if res["action"] == "skip":
+                entry["dst_map"].pop(loser, None)
+                entry["skipped"].append({"src": res["src"], "reason": res["reason"]})
+            else:
+                entry["dst_map"][loser] = res["dst"]
     return plan

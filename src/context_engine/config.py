@@ -39,7 +39,10 @@ def load_config(path: str) -> EngineConfig:
         data = {}
     if not isinstance(data, dict):
         raise ConfigError(f"config root must be a mapping, got {type(data).__name__}")
-    return EngineConfig.from_dict(data)
+    try:
+        return EngineConfig.from_dict(data)
+    except ValueError as exc:
+        raise ConfigError(f"invalid config ({path}): {exc}") from exc
 
 
 def load_project_config(path: str) -> ProjectConfig:
@@ -56,7 +59,10 @@ def load_project_config(path: str) -> ProjectConfig:
     if not isinstance(data, dict):
         raise ConfigError(
             f"project config root must be a mapping, got {type(data).__name__}")
-    return ProjectConfig.from_dict(data)
+    try:
+        return ProjectConfig.from_dict(data)
+    except ValueError as exc:
+        raise ConfigError(f"invalid project config ({path}): {exc}") from exc
 
 
 def find_config(start: Optional[str] = None) -> Optional[str]:

@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 import re
 
-from ..utils.hashing import sha256_file
+from ..utils.hashing import _excluded, sha256_file
+from ._cold_move import has_any_symlink_ancestor
 
 _VERSION_RE = re.compile(r"^(?P<stem>.+?) \((?P<n>\d+)\)(?P<ext>\.[^.]+)$")
 
@@ -83,18 +84,33 @@ def held_dupes(index: dict, held_root: str) -> list[dict]:
     return sorted(out, key=lambda d: d["sha256"])
 
 
-def classify_version_pairs(live_roots: list[str]) -> list[dict]:
-    """Find ``name (N).ext`` files whose base ``name.ext`` sits in the SAME dir.
+def classify_version_pairs(
+    live_roots: list[str],
+    *,
+    exclude_globs: list[str] | None = None,
+    org_root: str | None = None,
+    md_only: bool = True,
+) -> list[dict]:
+    """Find ``name (N).md`` files whose base ``name.md`` sits in the SAME dir.
 
+    Scoped to Markdown (``*.md``, case-insensitive) outside ``exclude_globs``.
+    Symlinks and files traversed via symlinked ancestors are reported with
+    ``kind='symlink'`` without dereferencing targets. For regular files,
     ``kind='accidental'`` iff byte-identical to base, else ``kind='lineage'``.
     Returns ``[{base, variant, n, kind, base_sha, variant_sha}]`` sorted by variant.
     """
-    out = []
+    excludes = list(exclude_globs) if exclude_globs else []
+    org_abs = os.path.abspath(org_root) if org_root else None
+    out: list[dict] = []
+    seen_variants: set[str] = set()
+
     for root in live_roots:
         root_abs = os.path.abspath(root)
         for dirpath, _d, filenames in os.walk(root_abs):
             names = set(filenames)
             for name in filenames:
+                if md_only and not name.lower().endswith(".md"):
+                    continue
                 m = _VERSION_RE.match(name)
                 if not m:
                     continue
@@ -103,6 +119,39 @@ def classify_version_pairs(live_roots: list[str]) -> list[dict]:
                     continue
                 base_p = os.path.join(dirpath, base_name)
                 var_p = os.path.join(dirpath, name)
+                if var_p in seen_variants:
+                    continue
+
+                if excludes:
+                    rel_root = os.path.relpath(var_p, root_abs).replace(os.sep, "/")
+                    if _excluded(rel_root, excludes):
+                        continue
+                    if org_abs is not None:
+                        try:
+                            if os.path.commonpath([var_p, org_abs]) == org_abs:
+                                rel_org = os.path.relpath(var_p, org_abs).replace(os.sep, "/")
+                                if _excluded(rel_org, excludes):
+                                    continue
+                        except ValueError:
+                            pass
+
+                seen_variants.add(var_p)
+
+                if has_any_symlink_ancestor(
+                    var_p, org_root=org_abs, extra_roots=[root_abs]
+                ) or has_any_symlink_ancestor(
+                    base_p, org_root=org_abs, extra_roots=[root_abs]
+                ):
+                    out.append({
+                        "base": base_p,
+                        "variant": var_p,
+                        "n": int(m.group("n")),
+                        "kind": "symlink",
+                        "base_sha": "",
+                        "variant_sha": "",
+                    })
+                    continue
+
                 base_sha = sha256_file(base_p)
                 var_sha = sha256_file(var_p)
                 out.append({

@@ -120,6 +120,21 @@ def test_recall_weak_hot_flag():
     assert len(out["cold"]) > 0  # cold still surfaced
 
 
+def test_recall_include_cold_false_makes_zero_cold_calls():
+    # REQ-PCK-04
+    calls = []
+
+    def fake_runner(args):
+        calls.append(args)
+        return COLD_HIT if "--index" in args else HOT_STRONG
+
+    out = qmd.recall("q", qmd=CFG, runner=fake_runner, include_cold=False)
+    assert len(calls) == 1
+    assert "--index" not in calls[0]
+    assert out["cold"] == []
+    assert out["tiers"] == ["hot"]
+
+
 # --- probe ----------------------------------------------------------------
 
 def test_probe_available():

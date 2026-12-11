@@ -15,7 +15,6 @@ module embeds nothing corpus-specific.
 from __future__ import annotations
 
 import glob
-import json
 import os
 import shutil
 import tempfile
@@ -23,12 +22,10 @@ import tempfile
 from ..config import resolve_manifest_path
 from ..models import EngineConfig
 from ..utils import manifests
-from ..utils.hashing import sha256_file
 from . import classify as _classify
 from . import (
     delta,
     distill_queue,
-    gatecalc,
     layer0,
     neardup,
     normalize,
@@ -37,6 +34,11 @@ from . import (
 )
 from . import (
     promote as _promote,
+)
+from ._cold_move import (
+    execute_safe_cold_move,
+    has_any_symlink_ancestor,
+    plan_safe_cold_move,
 )
 
 _LEDGER = "\n\n## Stripping Ledger\nDropped: none — near-verbatim seed.\n"
@@ -162,39 +164,27 @@ def route(cfg: EngineConfig, manifest_path: str, rows: list[dict],
     return {"seeded": seeded, "queued": queued, "hints": hints}
 
 
-def _archetype_for_inbox(cfg: EngineConfig, name: str, hint: dict) -> str:
-    if name in hint:
-        return hint[name]
-    gate_path = os.path.join(_inbox_dir(cfg), name + ".gate.json")
-    if os.path.exists(gate_path):
-        try:
-            with open(gate_path, encoding="utf-8") as fh:
-                return json.load(fh).get("archetype", "EXPLORATORY_CHAT")
-        except (OSError, json.JSONDecodeError):
-            pass
-    return "EXPLORATORY_CHAT"
-
-
 def gate_and_promote(cfg: EngineConfig, manifest_path: str, hint: dict,
                      apply: bool) -> dict:
-    """Stages 4-5: ensure a ``.gate.json`` then promote each inbox artifact.
+    """Stages 4-5: freshly evaluate and promote each inbox artifact.
 
     Per-artifact failures are caught and reported, never fatal to the run.
+    ``hint`` is accepted for API compatibility; archetypes and verdicts are
+    always derived freshly inside :func:`promote.promote`.
     """
+    del hint
     inbox = _inbox_dir(cfg)
     promoted: list[str] = []
     failures: list[dict] = []
     inbox_mds = sorted(glob.glob(os.path.join(inbox, "*.md")))
     for art in inbox_mds:
         name = os.path.basename(art)
-        archetype = _archetype_for_inbox(cfg, name, hint)
         if not apply:
             continue
-        gatecalc.write_gate(art, archetype, cfg.index_db,
-                            aggressive_archetypes=cfg.aggressive_archetypes)
         try:
             res = _promote.promote(
                 art, cfg.hot_root, manifest_path,
+                index_db=cfg.index_db,
                 domain_map=cfg.domain_map, default_domain=cfg.default_domain,
                 coverage_floors=cfg.coverage_floors,
                 aggressive_archetypes=cfg.aggressive_archetypes,
@@ -211,17 +201,19 @@ def gate_and_promote(cfg: EngineConfig, manifest_path: str, hint: dict,
 
 
 def dedup_hot(cfg: EngineConfig, manifest_path: str, just_promoted: list[str],
-              apply: bool) -> list[dict]:
+              apply: bool, *, skipped_out: list[dict] | None = None) -> list[dict]:
     """Stage 6: cluster hot near-dups; existing-hot-always-wins.
 
     A cluster with any established (not just-promoted) member keeps an established
     canonical and moves only the just-promoted losers cold. All-new clusters fall
-    back to :func:`neardup.pick_canonical`.
+    back to :func:`neardup.pick_canonical`. Never overwrites pre-existing cold
+    destinations; skipped moves are appended to ``skipped_out`` when provided.
     """
     promoted = {os.path.abspath(p) for p in just_promoted}
+    hot_root = cfg.hot_root or ""
     near_dup_cold = _near_dup_cold(cfg)
     md_files: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(cfg.hot_root):
+    for dirpath, dirnames, filenames in os.walk(hot_root):
         dirnames[:] = [d for d in dirnames if d != "_inbox"]
         for n in filenames:
             if n.lower().endswith(".md"):
@@ -229,30 +221,58 @@ def dedup_hot(cfg: EngineConfig, manifest_path: str, just_promoted: list[str],
     clusters = neardup.find_clusters(
         md_files, threshold=cfg.near_dup_threshold,
         export_prefixes=cfg.export_prefixes, generic_stems=cfg.generic_stems)
-    moves: list[dict] = []
+    candidates: list[dict] = []
     for cluster in clusters:
-        established = [p for p in cluster if os.path.abspath(p) not in promoted]
+        real_members = [
+            p for p in cluster
+            if not has_any_symlink_ancestor(p, org_root=hot_root)
+        ]
+        sym_members = [
+            p for p in cluster
+            if has_any_symlink_ancestor(p, org_root=hot_root)
+        ]
+        if not real_members:
+            if skipped_out is not None:
+                for sp in sym_members:
+                    skipped_out.append({"src": os.path.abspath(sp), "reason": "symlink"})
+            continue
+        established = [p for p in real_members if os.path.abspath(p) not in promoted]
         if established:
             canonical, _ = neardup.pick_canonical(established)
-            losers = [p for p in cluster if os.path.abspath(p) in promoted]
+            losers = [p for p in real_members if os.path.abspath(p) in promoted] + sym_members
         else:
-            canonical, losers = neardup.pick_canonical(cluster)
+            canonical, real_losers = neardup.pick_canonical(real_members)
+            losers = real_losers + sym_members
         for loser in losers:
-            rel = os.path.relpath(loser, cfg.hot_root)
-            moves.append({"loser": loser, "canonical": canonical,
-                          "dst": os.path.join(near_dup_cold, rel)})
-    if apply:
-        for m in moves:
-            os.makedirs(os.path.dirname(m["dst"]), exist_ok=True)
-            sha = sha256_file(m["loser"])
-            size = os.path.getsize(m["loser"])
-            shutil.move(m["loser"], m["dst"])
-            manifests.append(manifest_path, op="move", src_abs=m["loser"],
-                             dst_abs=m["dst"], sha256=sha, size_bytes=size,
-                             reason=f"cadence near-dup new-vs-hot; keeper={m['canonical']}",
-                             stage="cadence-neardup", reversible=True,
-                             path_style=cfg.path_style)
-    return moves
+            rel = os.path.relpath(loser, hot_root)
+            candidates.append({"loser": loser, "canonical": canonical,
+                               "dst": os.path.join(near_dup_cold, rel)})
+    executed: list[dict] = []
+    for m in candidates:
+        if apply:
+            res = execute_safe_cold_move(
+                m["loser"],
+                src_root=hot_root,
+                cold_root=near_dup_cold,
+                dst=m["dst"],
+                manifest_path=manifest_path,
+                reason=f"cadence near-dup new-vs-hot; keeper={m['canonical']}",
+                stage="cadence-neardup",
+                path_style=cfg.path_style,
+            )
+        else:
+            res = plan_safe_cold_move(
+                m["loser"],
+                src_root=hot_root,
+                cold_root=near_dup_cold,
+                dst=m["dst"],
+            )
+        if res["action"] == "skip":
+            if skipped_out is not None:
+                skipped_out.append({"src": res["src"], "reason": res["reason"]})
+        else:
+            executed.append({**m, "dst": res["dst"]})
+    return executed
 
 
 def normalize_step(cfg: EngineConfig, manifest_path: str, apply: bool) -> list[dict]:
@@ -305,7 +325,11 @@ def run(cfg: EngineConfig, apply: bool = False, runner=None,
     rows = classify_new(cfg, new)
     routed = route(cfg, mp, rows, apply)
     gp = gate_and_promote(cfg, mp, routed["hints"], apply)
-    moves = dedup_hot(cfg, mp, gp["promoted_paths"], apply) if apply else []
+    near_dup_skipped: list[dict] = []
+    moves = (
+        dedup_hot(cfg, mp, gp["promoted_paths"], apply, skipped_out=near_dup_skipped)
+        if apply else []
+    )
     norm = normalize_step(cfg, mp, apply) if apply else []
     idx = reindex_step(cfg, apply, runner=runner)
     return {
@@ -318,6 +342,7 @@ def run(cfg: EngineConfig, apply: bool = False, runner=None,
         "inbox_pending": gp["inbox_pending"],
         "failures": gp["failures"],
         "near_dup_moves": len(moves),
+        "near_dup_skipped": near_dup_skipped,
         "normalized": sum(1 for p in norm if p.get("changed")),
         "reindex": idx,
     }
