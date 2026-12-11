@@ -530,6 +530,70 @@ def test_resolve_locator_rejects_nul_backslash_urlencoded_and_absolute_paths(tmp
     assert f"{len(bad_locators)} hot hit(s) excluded by admissibility or hydration policy" in md
 
 
+def test_compile_pack_unreadable_hot_file_fails_closed_for_cold_hits(tmp_path):
+    # Regression for PR #1 Major: unreadable hot artifact must fail closed on cold inheritance
+    hot_root = tmp_path / "_hot"
+    cold_root = tmp_path / "_cold"
+    (hot_root / "reference").mkdir(parents=True)
+    cold_root.mkdir(parents=True)
+
+    raw_cold = cold_root / "raw.md"
+    raw_cold.write_text("Sensitive raw cold source.\n", encoding="utf-8")
+    raw_sha = hashing.sha256_file(str(raw_cold))
+
+    hot_prop = hot_root / "reference" / "restricted.md"
+    hot_prop.write_text(
+        f"---\nid: KB-R\nadmissibility: proprietary\n"
+        f"sources:\n  - sha256: {raw_sha}\n---\n\n# Secret\n",
+        encoding="utf-8",
+    )
+
+    os.chmod(str(hot_prop), 0o000)
+    try:
+        # Skip only if running as root where chmod 000 remains readable
+        try:
+            with open(str(hot_prop), "r", encoding="utf-8"):
+                pytest.skip("chmod 000 file remained readable under current privileges")
+        except OSError:
+            pass
+
+        cfg = EngineConfig(
+            hot_root=str(hot_root),
+            qmd=QmdConfig(collection_roots={"hot": str(hot_root), "cold": str(cold_root)}),
+        )
+        cold_payload = json.dumps([{"file": "qmd://cold/raw.md?index=cold", "score": 0.9}])
+        md = compile_pack(
+            PackRequest(project="P", role="research", task="t", max_admissibility="internal"),
+            config=cfg,
+            recall_runner=lambda args: cold_payload if "--index" in args else "[]",
+        )
+        assert "raw.md" not in md
+        assert raw_sha not in md
+        assert "1 cold hit(s) excluded by admissibility or hydration policy" in md
+    finally:
+        os.chmod(str(hot_prop), 0o644)
+
+    # Also verify an unreadable subdirectory under hot_root fails closed
+    locked_dir = hot_root / "decisions"
+    locked_dir.mkdir()
+    os.chmod(str(locked_dir), 0o000)
+    try:
+        try:
+            os.listdir(str(locked_dir))
+            pytest.skip("chmod 000 dir remained listable under current privileges")
+        except OSError:
+            pass
+        md_dir = compile_pack(
+            PackRequest(project="P", role="research", task="t", max_admissibility="internal"),
+            config=cfg,
+            recall_runner=lambda args: cold_payload if "--index" in args else "[]",
+        )
+        assert "raw.md" not in md_dir
+        assert "1 cold hit(s) excluded by admissibility or hydration policy" in md_dir
+    finally:
+        os.chmod(str(locked_dir), 0o755)
+
+
 def test_unknown_role_raises():
     with pytest.raises(ValueError):
         templates.get_role("nonsense")

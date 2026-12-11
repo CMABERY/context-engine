@@ -139,12 +139,12 @@ def test_faithfulness_discriminates_numbers_dates_list_markers_and_versions():
         assert tok in r_bad["unsupported_critical"]
     assert r_bad["score"] < 1.0
 
-    # Discriminating passing fixture: 1., 2., ## 1., v0.5, KB-1 are ABSENT from source
+    # Discriminating passing fixture: 1., 2., ## 1., v0.5, KB-1, REQ-01 are ABSENT from source
     src_ok = "Published release notes on 2026-07-01."
     art_ok = (
         "## 1. Release Notes\n"
         "1. Shipped v0.5 on 2026-07-01.\n"
-        "2. Tracked as KB-1.\n\n"
+        "2. Tracked as KB-1 and REQ-01 (ADR-12).\n\n"
         "## Stripping Ledger\nDropped chatter.\n"
     )
     r_ok = noloss.faithfulness(src_ok, art_ok)
@@ -162,6 +162,9 @@ def test_verbatim_self_consistency_ranges_ratios_paths_timestamps_and_backtracki
         "Path: /api/v1/items/42/details.",
         "URL: https://example.com/2026/07/01/post-123.",
         "Window: 2026-07-01/2026-07-02.",
+        "Window: 2026-07-01-2026-08-02.",
+        "Budget is $500-$999 and ceiling is $50M ($100k, $2B) with 10-20% growth (42-99 items).",
+        "Range $50M-$99M and 10%-20%.",
         "Log at /var/log/2026-07-01/42 failed.",
         "See https://example.com/blog/2026-07-01/42 for details.",
         "Price page https://shop.example.com/$100/42 works.",
@@ -219,3 +222,33 @@ def test_faithfulness_audits_critical_claims_inside_backtick_and_tilde_code_fenc
         assert "$999" in r["unsupported_critical"]
         assert "2026-07-01" in r["unsupported_critical"]
         assert r["score"] < 1.0
+
+
+def test_ranges_and_magnitude_currency_caught_in_faithfulness_and_coverage():
+    # Regression for PR #1 Blocker: currency ranges, scaled currency, percent/num/ISO ranges
+    src = "Budget is $500."
+    art = (
+        "## Summary\n"
+        "Budget is $500-$999 and ceiling is $50M ($100k, $2B) "
+        "with 10-20% growth (42-99 items).\n"
+    )
+    r = noloss.faithfulness(src, art)
+    for tok in ("$999", "$50M", "$100k", "$2B", "20%", "10-20%", "42-99"):
+        assert tok in r["unsupported_critical"], (tok, r)
+    assert r["score"] < 1.0
+
+    # Coverage catches dropped right-hand currency in range
+    g = noloss.gate("Range $500-$999.", "## Body\nOnly $500.\n")
+    assert "$999" in g["missing"]
+    assert g["coverage"] < 1.0
+
+    # ISO hyphenated date range catches fabricated end date
+    r_iso = noloss.faithfulness(
+        "Date 2026-07-01.", "## S\nWindow 2026-07-01-2026-08-02.\n")
+    assert "2026-08-02" in r_iso["unsupported_critical"]
+    assert r_iso["score"] < 1.0
+
+    # Scaled currency boundary: $50 must not match $50M
+    assert noloss.whole_token_contains("$50", "budget $50M") is False
+    assert noloss.whole_token_contains("$50M", "budget $50") is False
+    assert noloss.whole_token_contains("-$999", "budget $500-$999") is False

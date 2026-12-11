@@ -137,6 +137,12 @@ def test_promote_rejects_ten_plus_one_fabricated_currency_numeric_and_date(tmp_p
         ("starting 2026-07-01", r"2026-07-01"),
         ("at 25% growth", r"25%"),
         ("by 12/31/2024", r"12/31/2024"),
+        ("ranging $100-$999", r"\$999"),
+        ("capped at $50M", r"\$50M"),
+        ("with $100k reserve", r"\$100k"),
+        ("targeting $2B market", r"\$2B"),
+        ("growing 10-20%", r"20%"),
+        ("covering 42-99 items", r"42-99"),
     )):
         art = _stage(
             tmp_path, source_path=src_path, source_sha=src_sha,
@@ -208,7 +214,7 @@ def test_promote_aggressive_passes_with_absent_list_markers_and_version(tmp_path
             f"sources:\n  - sha256: {src_sha}\n    path: {src_path}\n---\n\n"
             "# Release\n\n## 1. Release Notes\n"
             "1. Shipped v0.5 on 2026-07-01.\n"
-            "2. Tracked as KB-1.\n\n"
+            "2. Tracked as KB-1 and REQ-01.\n\n"
             "## Stripping Ledger\nDropped chatter.\n"
         ),
     )

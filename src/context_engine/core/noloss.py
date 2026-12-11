@@ -26,21 +26,38 @@ _ISO_TS_RE = re.compile(
     r"(?<![A-Za-z0-9-])\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}"
     r"(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?(?![A-Za-z0-9-])"
 )
-# ISO date matches standalone YYYY-MM-DD and the date prefix of YYYY-MM-DDTHH:MM...
+# ISO date matches standalone YYYY-MM-DD, the date prefix of YYYY-MM-DDTHH:MM...,
+# slash intervals (2026-07-01/2026-07-02), and hyphenated ISO date ranges
+# (2026-07-01-2026-08-02).
 _ISO_DATE_RE = re.compile(
-    r"(?<![A-Za-z0-9-])\d{4}-\d{2}-\d{2}(?=(?:[Tt]\d{2}:\d{2})|(?![A-Za-z0-9-]))"
+    r"(?:(?<![A-Za-z0-9-])|(?<=\d{4}-\d{2}-\d{2}-))"
+    r"\d{4}-\d{2}-\d{2}"
+    r"(?=(?:[Tt]\d{2}:\d{2})|(?:-\d{4}-\d{2}-\d{2}(?![A-Za-z0-9-]))|(?![A-Za-z0-9-]))"
 )
 _US_DATE_RE = re.compile(r"(?<![A-Za-z0-9/])\d{1,2}/\d{1,2}/\d{4}(?![A-Za-z0-9/])")
 
-# Currency, percentage, and standalone numeric patterns prevent backtracking across
-# decimal/comma tails (e.g. $100.5a, 1,000a) and preserve unary minus (-$100, -10%, -5).
+# Currency, percentage, numeric range/ratio, and standalone numeric patterns prevent
+# backtracking across decimal/comma tails ($100.5a, 1,000a), preserve unary minus
+# (-$100, -10%, -5), handle currency magnitude suffixes ($50M, $100k, $2B, $1.5T),
+# and extract right-hand endpoints of hyphenated ranges ($500-$999, 10-20%).
+_MONEY_BODY = r"\$\d+(?:,\d{3})*(?:\.\d+)?[KkMmBbTt]?(?![A-Za-z0-9%]|\.\d|,\d)"
 _MONEY_RE = re.compile(
-    r"(?<![A-Za-z0-9$-])(?:(?<![A-Za-z0-9-])-)?\$\d+(?:,\d{3})*(?:\.\d+)?"
-    r"(?![A-Za-z0-9%]|\.\d|,\d)"
+    r"(?:(?<![A-Za-z0-9%-])-|"
+    r"(?<![A-Za-z0-9$-])|"
+    r"(?<=[A-Za-z0-9%]-))"
+    + _MONEY_BODY
 )
+_PERCENT_BODY = r"\d+(?:,\d{3})*(?:\.\d+)?%(?![A-Za-z0-9%]|\.\d|,\d)"
 _PERCENT_RE = re.compile(
-    r"(?<![A-Za-z0-9.,$-])(?:(?<![A-Za-z0-9-])-)?\d+(?:,\d{3})*(?:\.\d+)?%"
-    r"(?![A-Za-z0-9%]|\.\d|,\d)"
+    r"(?:(?<![A-Za-z0-9.,%-])-|"
+    r"(?<![A-Za-z0-9.,$-])|"
+    r"(?<=[0-9%]-))"
+    + _PERCENT_BODY
+)
+_NUM_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9.,$/-])"
+    r"\d+(?:,\d{3})*(?:\.\d+)?[-/]\d+(?:,\d{3})*(?:\.\d+)?%?"
+    r"(?![A-Za-z0-9%]|\.\d|,\d|[-/]\d)"
 )
 _NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9.,$-])(?<![A-Za-z0-9][_/])"
@@ -72,15 +89,29 @@ _VERSION_RE = re.compile(
 _SEMVER_RE = re.compile(
     r"(?<![A-Za-z0-9])\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?(?![A-Za-z0-9])"
 )
+# Alphanumeric identifiers must contain at least one ASCII letter (so KB-1, REQ-01,
+# 10-ABC stay excluded while pure-digit ranges/ratios like 42-99 or 9/10 are audited).
 _ALNUM_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)+(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])"
+    r"(?=[A-Za-z0-9_/-]*[A-Za-z])"
+    r"[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)+"
+    r"(?![A-Za-z0-9])"
+)
+# Identifier tokens like REQ-01, REQ-GOV-03A, ADR-12, JIRA-45 exempted from acronym checks.
+_IDENTIFIER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]+(?:-[A-Za-z]+)*-\d+[A-Za-z0-9-]*(?![A-Za-z0-9])"
 )
 
-_CURRENCY_EXACT_RE = re.compile(r"^-?\$\d+(?:,\d{3})*(?:\.\d+)?$")
+_CURRENCY_EXACT_RE = re.compile(r"^-?\$\d+(?:,\d{3})*(?:\.\d+)?[kmbt]?$")
 _PERCENT_EXACT_RE = re.compile(r"^-?\d+(?:,\d{3})*(?:\.\d+)?%$")
+_NUM_RANGE_EXACT_RE = re.compile(
+    r"^\d+(?:,\d{3})*(?:\.\d+)?[-/]\d+(?:,\d{3})*(?:\.\d+)?%?$"
+)
 _NUMBER_EXACT_RE = re.compile(r"^-?\d+(?:,\d{3})*(?:\.\d+)?$")
 _DATE_EXACT_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})$")
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_LEFT_RANGE_RE = re.compile(r"\d{4}-\d{2}-\d{2}-$")
+_ISO_DATE_RIGHT_RANGE_RE = re.compile(r"^-\d{4}-\d{2}-\d{2}(?![a-z0-9-])")
 _ISO_TIME_TAIL_RE = re.compile(r"^t\d{2}:\d{2}")
 
 
@@ -96,10 +127,8 @@ def whole_token_contains(fact: str, text: str) -> bool:
     """Return True iff ``fact`` appears in ``text`` as a Whole-Token Match.
 
     Case-insensitive and whitespace-collapsed, respecting alphanumeric, unary
-    sign, decimal, comma-grouping, currency, percentage, and identifier
-    boundaries so ``5`` does not match ``2025``, ``15``, ``-5``, ``v0.5``, or
-    ``KB-5``; ``$100`` does not match ``$1000``, ``$100.50``, ``-$100``, or
-    ``$100%``; and ``100%`` does not match ``1,100%`` or ``-100%``.
+    sign vs range-hyphen, decimal, comma-grouping, currency magnitude suffix,
+    percentage, and identifier boundaries.
     """
     f_norm = _normalize(fact).lower()
     if not f_norm:
@@ -110,10 +139,11 @@ def whole_token_contains(fact: str, text: str) -> bool:
 
     is_currency = bool(_CURRENCY_EXACT_RE.fullmatch(f_norm))
     is_percent = bool(_PERCENT_EXACT_RE.fullmatch(f_norm))
+    is_num_range = bool(_NUM_RANGE_EXACT_RE.fullmatch(f_norm))
     is_number = bool(_NUMBER_EXACT_RE.fullmatch(f_norm))
     is_date = bool(_DATE_EXACT_RE.fullmatch(f_norm))
     is_iso_date = bool(_ISO_DATE_EXACT_RE.fullmatch(f_norm))
-    is_numeric_like = is_currency or is_percent or is_number
+    is_numeric_like = is_currency or is_percent or is_number or is_num_range
     has_leading_minus = f_norm.startswith("-")
 
     starts_alnum = _is_ascii_alnum(f_norm[0])
@@ -132,20 +162,28 @@ def whole_token_contains(fact: str, text: str) -> bool:
             if _is_ascii_alnum(left_char):
                 continue
         if is_numeric_like:
-            # Unary sign boundary: positive tokens must not match inside negative tokens
-            # (-5, -$100, -10%), and negative tokens must not follow another '-' or alnum.
             if left_char == "-":
-                continue
+                # Positive currency ($999 in $500-$999 or $50M-$99M) and positive
+                # percentage (20% in 10-20% or 10%-20%) may follow a range hyphen.
+                range_hyphen_ok = False
+                if not has_leading_minus:
+                    if is_currency and (_is_ascii_alnum(left_2) or left_2 == "%"):
+                        range_hyphen_ok = True
+                    elif is_percent and (left_2.isdigit() or left_2 == "%"):
+                        range_hyphen_ok = True
+                if not range_hyphen_ok:
+                    continue
             if left_char == "," and left_2.isdigit():
                 continue
         if is_currency and left_char == "$":
             continue
-        if (is_number or is_percent) and left_char in ("$", "."):
+        if (is_number or is_percent or is_num_range) and left_char in ("$", "."):
             continue
-        if is_number and left_char in ("_", "/") and _is_ascii_alnum(left_2):
+        if (is_number or is_num_range) and left_char in ("_", "/") and _is_ascii_alnum(left_2):
             continue
         if is_iso_date and left_char == "-" and left_2.isdigit():
-            continue
+            if not _ISO_DATE_LEFT_RANGE_RE.search(t_norm[:s]):
+                continue
         if (is_date and not is_iso_date) and left_char == "/" and left_2.isdigit():
             continue
         if (not is_numeric_like) and starts_alnum and left_char == "_" and _is_ascii_alnum(left_2):
@@ -156,7 +194,7 @@ def whole_token_contains(fact: str, text: str) -> bool:
             # Allow YYYY-MM-DD to match the date portion of YYYY-MM-DDTHH:MM...
             return True
 
-        if ends_alnum or is_percent:
+        if ends_alnum or is_percent or (is_num_range and f_norm.endswith("%")):
             if _is_ascii_alnum(right_char):
                 continue
         if is_numeric_like:
@@ -166,10 +204,13 @@ def whole_token_contains(fact: str, text: str) -> bool:
                 continue
             if right_char == "," and right_2.isdigit():
                 continue
-        if is_number and right_char in ("-", "_", "/") and _is_ascii_alnum(right_2):
+        if (is_number or is_num_range) and right_char in ("-", "_", "/") and _is_ascii_alnum(
+            right_2
+        ):
             continue
         if is_iso_date and right_char == "-" and right_2.isdigit():
-            continue
+            if not _ISO_DATE_RIGHT_RANGE_RE.match(t_norm[e:]):
+                continue
         if (is_date and not is_iso_date) and right_char == "/" and right_2.isdigit():
             continue
         if (not is_numeric_like) and ends_alnum and right_char == "_" and _is_ascii_alnum(right_2):
@@ -180,8 +221,8 @@ def whole_token_contains(fact: str, text: str) -> bool:
     return False
 
 
-def _mask_non_standalone_numerics(text: str) -> str:
-    """Mask structural/composite numeric tokens before standalone-number matching."""
+def _mask_before_ranges(text: str) -> str:
+    """Mask structural/composite tokens before numeric range and number extraction."""
     cleaned = _HEADING_SEC_NUM_RE.sub(r"\1", text)
     cleaned = _ORDERED_LIST_RE.sub(" ", cleaned)
     for rx in (
@@ -191,7 +232,6 @@ def _mask_non_standalone_numerics(text: str) -> str:
         _ISO_DATE_RE,
         _US_DATE_RE,
         _MONEY_RE,
-        _PERCENT_RE,
         _VERSION_RE,
         _SEMVER_RE,
         _ALNUM_ID_RE,
@@ -200,9 +240,15 @@ def _mask_non_standalone_numerics(text: str) -> str:
     return cleaned
 
 
-def _extract_standalone_numbers(text: str) -> list[str]:
-    cleaned = _mask_non_standalone_numerics(text)
-    return _NUMBER_RE.findall(cleaned)
+def _extract_ranges_and_standalone_numbers(text: str) -> list[str]:
+    """Extract pure numeric ranges/ratios (e.g. ``42-99``, ``10-20%``, ``9/10``)
+    followed by standalone numbers without double-extracting range endpoints."""
+    cleaned = _mask_before_ranges(text)
+    ranges = _NUM_RANGE_RE.findall(cleaned)
+    without_ranges = _NUM_RANGE_RE.sub(" ", cleaned)
+    without_pcts = _PERCENT_RE.sub(" ", without_ranges)
+    numbers = _NUMBER_RE.findall(without_pcts)
+    return ranges + numbers
 
 
 def extract_facts(source_text: str) -> list[str]:
@@ -235,7 +281,7 @@ def extract_facts(source_text: str) -> list[str]:
     # finditer + group(0) so we keep the whole decision LINE, not a sub-group.
     for m in _DECISION_RE.finditer(scalar_text):
         add(_normalize(m.group(0)))
-    for m in _extract_standalone_numbers(scalar_text):
+    for m in _extract_ranges_and_standalone_numbers(scalar_text):
         add(m)
 
     return facts
@@ -296,9 +342,11 @@ def _extract_faithfulness_specifics(text: str) -> tuple[list[str], list[str]]:
 
     Frontmatter is removed first. All post-frontmatter text (including headings,
     Stripping Ledger, and fenced code blocks) is audited for critical specifics
-    (money, percentages, ISO/US dates, standalone numerics). Markdown heading
-    lines (outside code fences) are exempted from proper-noun and acronym
-    extraction, and multi-word proper nouns are restricted to single lines.
+    (money, percentages, ISO/US dates, numeric ranges/ratios, standalone
+    numerics). Markdown heading lines (outside code fences) are exempted from
+    proper-noun and acronym extraction, identifier tokens (e.g. ``REQ-01``,
+    ``ADR-12``) are exempted from acronym extraction, and multi-word proper
+    nouns are restricted to single lines.
     """
     fm = parse_frontmatter(text)
     body = fm.body
@@ -319,11 +367,12 @@ def _extract_faithfulness_specifics(text: str) -> tuple[list[str], list[str]]:
     for rx in (_MONEY_RE, _PERCENT_RE, _ISO_DATE_RE, _US_DATE_RE):
         for m in rx.findall(body):
             add_to(critical, m)
-    for m in _extract_standalone_numbers(body):
+    for m in _extract_ranges_and_standalone_numbers(body):
         add_to(critical, m)
 
     non_heading_text = "\n".join(_non_heading_lines(body))
-    for m in _ALLCAPS_RE.findall(non_heading_text):
+    acronym_text = _IDENTIFIER_TOKEN_RE.sub(" ", non_heading_text)
+    for m in _ALLCAPS_RE.findall(acronym_text):
         add_to(entities, m)
     for m in _PROPER_RE.findall(non_heading_text):
         add_to(entities, m)

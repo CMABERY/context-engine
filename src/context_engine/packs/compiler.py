@@ -176,8 +176,15 @@ def _scan_hot_citations(
 
     max_labels: dict[str, str] = {}
     tainted: set[str] = set()
+    walk_failed = False
 
-    for dirpath, dirnames, filenames in os.walk(root_local):
+    def _on_walk_error(_exc: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    for dirpath, dirnames, filenames in os.walk(root_local, onerror=_on_walk_error):
+        if walk_failed:
+            return False, {}, set()
         dirnames[:] = sorted(d for d in dirnames if d != "_inbox")
         for name in sorted(filenames):
             if not name.lower().endswith(".md"):
@@ -187,7 +194,7 @@ def _scan_hot_citations(
                 with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
             except OSError:
-                continue
+                return False, {}, set()
 
             fm = parse_frontmatter(text)
             if not fm.valid:
@@ -218,6 +225,9 @@ def _scan_hot_citations(
                 prev = max_labels.get(digest)
                 if prev is None or eff_rank > admissibility_rank(prev):
                     max_labels[digest] = effective
+
+    if walk_failed:
+        return False, {}, set()
 
     return True, max_labels, tainted
 
