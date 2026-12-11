@@ -556,3 +556,123 @@ def test_req_mnt_02_pyproject_core_dependency_strictly_pyyaml_only():
         assert 'requires-python = ">=3.10"' in pyproject_text
         assert '"PyYAML>=6.0"' in pyproject_text
         assert "embeddings = [" in pyproject_text
+
+
+def test_missing_fastembed_extra_raises_clear_runtime_error(tmp_path, monkeypatch):
+    # Even when [embeddings] is installed in the host venv, missing fastembed fails cleanly.
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+    cfg = _make_local_cfg(tmp_path, semantic_enabled=True)
+    adapter = LocalSqliteAdapter(cfg)
+    with pytest.raises(RuntimeError, match="context-engine\\[embeddings\\]"):
+        adapter.reindex(apply=True)
+
+
+def test_sqlite_vec_and_python_cosine_parity_and_real_fastembed_runtime(tmp_path, monkeypatch):
+    # Live runtime verification when optional [embeddings] extra is installed.
+    pytest.importorskip("fastembed")
+    pytest.importorskip("sqlite_vec")
+
+    cfg = _make_local_cfg(tmp_path, semantic_enabled=True)
+    assert cfg.hot_root
+    ref = Path(cfg.hot_root) / "reference"
+    ref.mkdir(parents=True)
+    docs = {
+        "containment.md": (
+            "## Containment\n"
+            "Quarantine untrusted autonomous agent outputs before mutating durable state.\n"
+        ),
+        "sqlite_tuning.md": (
+            "## SQLite\n"
+            "Configure busy_timeout and WAL checkpointing for concurrent readers.\n"
+        ),
+        "sourdough.md": (
+            "## Baking\n"
+            "Recipe for baking sourdough bread with wild starter yeast and flour.\n"
+        ),
+    }
+    for fname, body in docs.items():
+        (ref / fname).write_text(
+            f"---\nid: {fname[:-3]}\nstatus: stable\ntype: reference-note\n"
+            f"sources:\n  - sha256: {'E' * 64}\n---\n\n# {fname[:-3]}\n\n{body}",
+            encoding="utf-8",
+        )
+
+    adapter = LocalSqliteAdapter(cfg)
+    rx = adapter.reindex(apply=True)
+    assert rx["ok"] is True
+    assert rx["semantic_enabled"] is True
+    pr = adapter.probe()
+    assert pr["available"] is True
+    assert pr["embedded_sections"] == 3
+    assert pr["sqlite_vec"] is True
+    assert "sqlite-vec" in pr["detail"]
+
+    # Zero-lexical-overlap query must rank containment.md #1 using real fastembed + sqlite-vec,
+    # creating zero sidecar files in the index directory.
+    db_dir = Path(adapter.db_path).parent
+    before = sorted(p.name for p in db_dir.iterdir())
+    res_vec = adapter.recall("sandboxing LLM actions", include_cold=False)
+    after = sorted(p.name for p in db_dir.iterdir())
+    assert before == after
+    assert res_vec["ok"] is True
+    assert res_vec["hot"]
+    assert res_vec["hot"][0]["artifact_id"] == "containment"
+
+    # Verify exact ranking parity when sqlite-vec is unavailable (pure-Python fallback)
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+    res_py = adapter.recall("sandboxing LLM actions", include_cold=False)
+    assert [h["artifact_id"] for h in res_py["hot"]] == [
+        h["artifact_id"] for h in res_vec["hot"]
+    ]
+
+
+def test_incremental_embedding_reuse_skips_unchanged_docs_and_reembeds_modified(
+    tmp_path, monkeypatch
+):
+    # Subsequent reindex reuses cached embeddings by (doc_sha256, section_idx, title)
+    # and only invokes the embedder for newly added or modified documents.
+    from context_engine.adapters import local_sqlite as ls_mod
+
+    calls: list[list[str]] = []
+
+    def fake_factory(_model_name: str):
+        def _embed(texts: list[str]) -> list[list[float]]:
+            calls.append(list(texts))
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+        return _embed
+
+    monkeypatch.setattr(ls_mod, "_default_fastembed_embedder", fake_factory)
+
+    cfg = _make_local_cfg(tmp_path, semantic_enabled=True)
+    assert cfg.hot_root
+    ref = Path(cfg.hot_root) / "reference"
+    ref.mkdir(parents=True)
+    doc_a = ref / "a.md"
+    doc_b = ref / "b.md"
+    for p, title in ((doc_a, "Alpha"), (doc_b, "Beta")):
+        p.write_text(
+            f"---\nid: {title}\nstatus: stable\ntype: reference-note\n"
+            f"sources:\n  - sha256: {'C' * 64}\n---\n\n# {title}\n\n## S\nBody {title}.\n",
+            encoding="utf-8",
+        )
+
+    # First build embeds both docs
+    LocalSqliteAdapter(cfg).reindex(apply=True)
+    assert len(calls) == 1
+    assert len(calls[0]) == 2
+
+    # Second build with zero changes invokes embedder zero times
+    LocalSqliteAdapter(cfg).reindex(apply=True)
+    assert len(calls) == 1
+
+    # Modifying one doc embeds only the modified doc
+    doc_b.write_text(
+        f"---\nid: Beta\nstatus: stable\ntype: reference-note\n"
+        f"sources:\n  - sha256: {'D' * 64}\n---\n\n# Beta\n\n## S\nUpdated body Beta.\n",
+        encoding="utf-8",
+    )
+    LocalSqliteAdapter(cfg).reindex(apply=True)
+    assert len(calls) == 2
+    assert len(calls[1]) == 1
+    assert "Updated body Beta." in calls[1][0]

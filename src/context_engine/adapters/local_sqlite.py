@@ -35,6 +35,7 @@ import re
 import sqlite3
 import struct
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Optional
 from urllib.parse import quote
@@ -272,8 +273,33 @@ def _dedupe_roots(roots: list[str]) -> list[str]:
     return [local for local, _ in kept]
 
 
+_EMBEDDER_CACHE: dict[str, Embedder] = {}
+_EMBEDDER_CACHE_LOCK = threading.Lock()
+_FASTEMBED_BATCH_SIZE = 32
+_FASTEMBED_MAX_CHARS = 2048
+
+
+def _try_load_sqlite_vec(conn: sqlite3.Connection) -> bool:
+    """Load the optional ``sqlite-vec`` extension onto ``conn`` if available."""
+    if not hasattr(conn, "enable_load_extension"):
+        return False
+    try:
+        import sqlite_vec
+    except ImportError:
+        return False
+    try:
+        conn.enable_load_extension(True)
+        try:
+            sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+    except (AttributeError, OSError, sqlite3.Error):
+        return False
+    return True
+
+
 def _default_fastembed_embedder(model_name: str) -> Embedder:
-    """Lazily load ``fastembed.TextEmbedding`` from optional ``[embeddings]`` extra."""
+    """Lazily load and cache ``fastembed.TextEmbedding`` from ``[embeddings]`` extra."""
     try:
         from fastembed import TextEmbedding
     except ImportError as exc:
@@ -282,12 +308,34 @@ def _default_fastembed_embedder(model_name: str) -> Embedder:
             "(pip install 'context-engine[embeddings]')."
         ) from exc
 
-    model = TextEmbedding(model_name=model_name)
+    with _EMBEDDER_CACHE_LOCK:
+        cached = _EMBEDDER_CACHE.get(model_name)
+        if cached is not None:
+            return cached
+        threads = min(4, max(1, os.cpu_count() or 1))
+        model = TextEmbedding(model_name=model_name, threads=threads)
 
-    def _embed(texts: list[str]) -> list[list[float]]:
-        return [list(map(float, vec)) for vec in model.embed(texts)]
+        def _embed(texts: list[str]) -> list[list[float]]:
+            if not texts:
+                return []
+            clipped = [t[:_FASTEMBED_MAX_CHARS] for t in texts]
+            if len(clipped) <= 1:
+                return [
+                    list(map(float, vec))
+                    for vec in model.embed(clipped, batch_size=_FASTEMBED_BATCH_SIZE)
+                ]
+            # Sort by length before batching to minimize ONNX padding waste, then restore order.
+            order = sorted(range(len(clipped)), key=lambda idx: len(clipped[idx]))
+            sorted_texts = [clipped[idx] for idx in order]
+            out: list[list[float]] = [[] for _ in clipped]
+            for pos, vec in enumerate(
+                model.embed(sorted_texts, batch_size=_FASTEMBED_BATCH_SIZE)
+            ):
+                out[order[pos]] = list(map(float, vec))
+            return out
 
-    return _embed
+        _EMBEDDER_CACHE[model_name] = _embed
+        return _embed
 
 
 def _atomic_replace_with_retry(src: str, dst: str, busy_timeout_ms: int) -> None:
@@ -340,6 +388,7 @@ class LocalSqliteAdapter:
         self._config = config
         self._db_path = db_path or self._resolve_db_path(config)
         self._embedder = embedder
+        self._custom_embedder = embedder is not None
 
     @staticmethod
     def _resolve_db_path(config: EngineConfig) -> str:
@@ -416,12 +465,26 @@ class LocalSqliteAdapter:
         try:
             conn = _open_readonly(self._db_path, self._config.recall.busy_timeout_ms)
             hot_cnt = conn.execute("SELECT COUNT(*) FROM hot_sections").fetchone()[0]
+            emb_cnt = conn.execute(
+                "SELECT COUNT(*) FROM hot_sections WHERE embedding IS NOT NULL"
+            ).fetchone()[0]
             cold_cnt = conn.execute("SELECT COUNT(*) FROM cold_docs").fetchone()[0]
+            has_vec = _try_load_sqlite_vec(conn)
+            if emb_cnt:
+                vec_label = "sqlite-vec" if has_vec else "python-cosine"
+                detail = (
+                    f"local_sqlite ready ({hot_cnt} hot sections, {emb_cnt} embedded, "
+                    f"{cold_cnt} cold docs, {vec_label})"
+                )
+            else:
+                detail = f"local_sqlite ready ({hot_cnt} hot sections, {cold_cnt} cold docs)"
             return {
                 "available": True,
                 "backend": self.backend_name,
                 "db_path": self._db_path,
-                "detail": f"local_sqlite ready ({hot_cnt} hot sections, {cold_cnt} cold docs)",
+                "embedded_sections": int(emb_cnt),
+                "sqlite_vec": has_vec,
+                "detail": detail,
             }
         except sqlite3.Error as exc:
             return {
@@ -464,6 +527,16 @@ class LocalSqliteAdapter:
             )
 
         embedder = self._get_embedder()
+        cached_vectors: dict[tuple[str, int, str], bytes] = {}
+        if (
+            embedder is not None
+            and not self._custom_embedder
+            and os.path.isfile(db_abs)
+            and _is_sqlite(db_abs)
+        ):
+            cached_vectors = self._load_cached_embeddings(
+                db_abs, self._config.recall.embedding_model
+            )
         out_dir = os.path.dirname(db_abs)
         os.makedirs(out_dir, exist_ok=True)
         busy_ms = max(int(self._config.recall.busy_timeout_ms), 5000)
@@ -484,12 +557,17 @@ class LocalSqliteAdapter:
 
             if hot_root and os.path.isdir(hot_root):
                 hot_docs_count, hot_sections_count = self._index_hot(
-                    conn, hot_root, embedder
+                    conn, hot_root, embedder, cached_vectors=cached_vectors
                 )
             for coll_name, cold_root in cold_entries:
                 if os.path.isdir(cold_root):
                     cold_docs_count += self._index_cold(conn, coll_name, cold_root)
 
+            model_tag = (
+                self._config.recall.embedding_model
+                if (embedder is not None and not self._custom_embedder)
+                else ""
+            )
             conn.executemany(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 [
@@ -497,6 +575,7 @@ class LocalSqliteAdapter:
                     ("hot_root", hot_root or ""),
                     ("cold_roots", json.dumps(cold_entries)),
                     ("semantic_enabled", "1" if embedder is not None else "0"),
+                    ("embedding_model", model_tag),
                 ],
             )
             conn.commit()
@@ -590,15 +669,50 @@ class LocalSqliteAdapter:
             """
         )
 
+    def _load_cached_embeddings(
+        self, db_path: str, expected_model: str
+    ) -> dict[tuple[str, int, str], bytes]:
+        """Read reusable section embeddings keyed by ``(doc_sha256, section_idx, title)``."""
+        if not expected_model:
+            return {}
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = _open_readonly(db_path, self._config.recall.busy_timeout_ms)
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'embedding_model'"
+            ).fetchone()
+            if not row or str(row[0]) != expected_model:
+                return {}
+            rows = conn.execute(
+                """
+                SELECT d.sha256, s.section_idx, d.title, s.embedding
+                FROM hot_sections s
+                JOIN hot_docs d ON d.doc_id = s.doc_id
+                WHERE s.embedding IS NOT NULL
+                """
+            ).fetchall()
+            return {
+                (str(r[0]), int(r[1]), str(r[2])): bytes(r[3])
+                for r in rows
+                if r[3] is not None
+            }
+        except sqlite3.Error:
+            return {}
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _index_hot(
         self,
         conn: sqlite3.Connection,
         hot_root: str,
         embedder: Optional[Embedder],
+        *,
+        cached_vectors: Optional[dict[tuple[str, int, str], bytes]] = None,
     ) -> tuple[int, int]:
         excludes = list(self._config.exclude_globs)
         doc_count = 0
-        pending_sections: list[tuple[int, str, int, str, str, str, str]] = []
+        pending_sections: list[tuple[int, str, int, str, str, str, str, str]] = []
 
         for dirpath, dirnames, filenames in os.walk(hot_root):
             rel_dir = os.path.relpath(dirpath, hot_root).replace(os.sep, "/")
@@ -663,21 +777,31 @@ class LocalSqliteAdapter:
 
                 for heading, sec_idx, sec_body in _extract_hot_sections(text, title):
                     pending_sections.append(
-                        (doc_id, heading, sec_idx, sec_body, title, aliases_text, domain)
+                        (doc_id, heading, sec_idx, sec_body, title, aliases_text, domain, sha)
                     )
 
         embeddings: list[Optional[bytes]] = [None] * len(pending_sections)
         if embedder is not None and pending_sections:
-            texts = [
-                f"{title}\n{heading}\n{aliases_text}\n{sec_body}".strip()
-                for _doc_id, heading, _idx, sec_body, title, aliases_text, _dom in pending_sections
-            ]
-            vectors = embedder(texts)
-            for i, vec in enumerate(vectors):
-                embeddings[i] = _pack_vector(vec)
+            cache = cached_vectors or {}
+            to_embed_indices: list[int] = []
+            to_embed_texts: list[str] = []
+            for idx_row, row in enumerate(pending_sections):
+                _doc_id, heading, sec_idx, sec_body, title, aliases_text, _dom, sha = row
+                hit = cache.get((sha, sec_idx, title))
+                if hit is not None:
+                    embeddings[idx_row] = hit
+                else:
+                    to_embed_indices.append(idx_row)
+                    to_embed_texts.append(
+                        f"{title}\n{heading}\n{aliases_text}\n{sec_body}".strip()
+                    )
+            if to_embed_texts:
+                vectors = embedder(to_embed_texts)
+                for pos, vec in enumerate(vectors):
+                    embeddings[to_embed_indices[pos]] = _pack_vector(vec)
 
         for idx_row, row in enumerate(pending_sections):
-            doc_id, heading, sec_idx, sec_body, title, aliases_text, domain = row
+            doc_id, heading, sec_idx, sec_body, title, aliases_text, domain, _sha = row
             cur_sec = conn.execute(
                 "INSERT INTO hot_sections(doc_id, heading, section_idx, body, embedding) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -947,9 +1071,30 @@ class LocalSqliteAdapter:
         limit: int,
     ) -> list[tuple[int, float]]:
         q_vecs = embedder([raw_query])
-        if not q_vecs:
+        if not q_vecs or not q_vecs[0]:
             return []
         q_vec = q_vecs[0]
+        if _try_load_sqlite_vec(conn):
+            q_blob = _pack_vector(q_vec)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT section_id, sim
+                    FROM (
+                        SELECT section_id, (1.0 - vec_distance_cosine(embedding, ?)) AS sim
+                        FROM hot_sections
+                        WHERE embedding IS NOT NULL
+                    )
+                    WHERE sim IS NOT NULL AND sim > 0.0
+                    ORDER BY sim DESC, section_id ASC
+                    LIMIT ?
+                    """,
+                    (q_blob, limit),
+                ).fetchall()
+                return [(int(r[0]), float(r[1])) for r in rows]
+            except sqlite3.Error:
+                # Fall back to pure-Python cosine on mismatched dims or SQLite errors.
+                pass
         scored: list[tuple[int, float]] = []
         for sid, blob in conn.execute(
             "SELECT section_id, embedding FROM hot_sections WHERE embedding IS NOT NULL"
