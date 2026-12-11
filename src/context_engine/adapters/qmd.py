@@ -21,7 +21,7 @@ import json
 import re
 import shlex
 import subprocess
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from ..models import QmdConfig
 
@@ -33,25 +33,70 @@ _PATH_RE = re.compile(r"(?:result:|^)\s*(\S+\.md)")
 _MISS_RE = re.compile(r"no results", re.IGNORECASE)
 
 
+class QmdError(subprocess.SubprocessError):
+    """Structured failure from an external recall CLI invocation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: Optional[int] = None,
+        stderr: str = "",
+        stdout: str = "",
+        timed_out: bool = False,
+        timeout_seconds: Optional[float] = None,
+    ) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr = stderr
+        self.stdout = stdout
+        self.timed_out = timed_out
+        self.timeout_seconds = timeout_seconds
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "code": "timeout" if self.timed_out else "nonzero_exit",
+            "timed_out": self.timed_out,
+            "timeout_seconds": self.timeout_seconds,
+            "returncode": self.returncode,
+            "stderr": self.stderr[:500],
+        }
+
+
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
 
-def _try_parse_json(text: str) -> list[dict] | None:
-    """Parse qmd ``--json`` output, tolerating leading/trailing non-JSON noise.
+def _extract_json_list(text: str) -> list[Any] | None:
+    """Parse a JSON array from stdout, tolerating leading/trailing non-JSON lines."""
+    stripped = text.strip()
+    if stripped.startswith("["):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, list):
+                return data
+        except (json.JSONDecodeError, ValueError):
+            pass
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("[", pos)
+        if idx == -1:
+            return None
+        try:
+            obj, _end = decoder.raw_decode(text, idx)
+            if isinstance(obj, list):
+                return obj
+        except (json.JSONDecodeError, ValueError):
+            pass
+        pos = idx + 1
 
-    qmd writes JSON to stdout and progress to stderr; combined, trailing noise
-    may follow the closing ``]``. Slice from the first ``[`` to the last ``]``.
-    """
-    start = text.find("[")
-    end = text.rfind("]")
-    if start == -1 or end == -1 or end < start:
-        return None
-    try:
-        data = json.loads(text[start: end + 1])
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(data, list):
+
+def _try_parse_json(text: str) -> list[dict] | None:
+    """Parse qmd ``--json`` stdout output into sorted ``[{path, score}]``."""
+    data = _extract_json_list(text)
+    if data is None:
         return None
     results = []
     for item in data:
@@ -68,18 +113,18 @@ def _try_parse_json(text: str) -> list[dict] | None:
         results.append({"path": path, "score": score})
     results.sort(key=lambda r: r["score"], reverse=True)
     return results
-
-
 def parse_results(text: str) -> list[dict]:
     """Parse qmd output into ``[{path, score}]`` sorted descending.
 
     Handles JSON (``--json``) and text (mock/legacy) shapes; ``[]`` on miss/empty.
     """
-    if not text.strip() or _MISS_RE.search(text):
+    if not text.strip():
         return []
     json_results = _try_parse_json(text)
     if json_results is not None:
         return json_results
+    if _MISS_RE.search(text):
+        return []
     results: list[dict] = []
     for line in text.splitlines():
         sm = _SCORE_RE.search(line)
@@ -119,22 +164,22 @@ def _dedup_cold(hot_results: list[dict], cold_results: list[dict]) -> list[dict]
 # ---------------------------------------------------------------------------
 
 def hot_command(query: str, qmd: QmdConfig) -> list[str]:
-    """argv for a hot (vector/rerank) recall.
+    """argv for a hot (vector/rerank) recall with explicit ``--`` terminator.
 
-    The query is a RAW argv element — no surrounding quotes. Quoting is the
-    runner's job: ``subprocess`` handles argv directly, and the shell-wrapped
-    path shell-quotes via :func:`build_shell_command`.
+    The query is a RAW argv element — no surrounding quotes. An explicit ``--``
+    option terminator precedes the query so leading-dash queries cannot be
+    parsed as CLI options (``REQ-RET-07B``).
     """
-    return [qmd.hot_verb, qmd.json_flag, query]
+    return [qmd.hot_verb, qmd.json_flag, "--", query]
 
 
 def cold_command(query: str, qmd: QmdConfig) -> list[str]:
-    """argv for a cold (BM25/FTS) recall.
+    """argv for a cold (BM25/FTS) recall with explicit ``--`` terminator.
 
     Uses ``search`` (NOT ``query``) on the cold index — ``query --index cold``
     would trigger a large reranker-model download.
     """
-    return [qmd.cold_verb, qmd.json_flag, "--index", qmd.cold_index, query]
+    return [qmd.cold_verb, qmd.json_flag, "--index", qmd.cold_index, "--", query]
 
 
 def reindex_commands(qmd: QmdConfig) -> tuple[list[list[str]], list[str]]:
@@ -152,38 +197,114 @@ def reindex_commands(qmd: QmdConfig) -> tuple[list[list[str]], list[str]]:
 # Default runner (shell out to qmd)
 # ---------------------------------------------------------------------------
 
+def _quote_shell_path(path: str) -> str:
+    """Shell-quote a path while allowing a leading ``~`` / ``~/`` to expand in bash."""
+    if path == "~":
+        return '"$HOME"'
+    if path.startswith("~/"):
+        rest = path[2:]
+        return '"$HOME"/' + shlex.quote(rest) if rest else '"$HOME"/'
+    return shlex.quote(path)
+
+
 def build_shell_command(qmd: QmdConfig, args: list[str]) -> str:
     """Build a POSIX-shell command string for the ``bash -lc`` runner paths.
 
-    Every component — the binary, the cwd, and each arg (including the raw query)
-    — is shell-quoted, so spaces and shell metacharacters are safe. The shell
-    that runs this is bash (``wsl bash -lc`` / ``bash -lc``), so POSIX quoting
-    via :func:`shlex.quote` is correct.
+    Leading ``~`` / ``~/`` in ``qmd.cwd`` and ``qmd.bin`` expands via ``"$HOME"``
+    while every remaining path segment and argument (including the raw query)
+    is shell-quoted via :func:`shlex.quote`.
     """
-    quoted = " ".join(shlex.quote(a) for a in [qmd.bin, *args])
-    return f"cd {shlex.quote(qmd.cwd)} && {quoted}"
+    bin_part = _quote_shell_path(qmd.bin)
+    cwd_part = _quote_shell_path(qmd.cwd)
+    arg_parts = " ".join(shlex.quote(a) for a in args)
+    cmd = f"{bin_part} {arg_parts}" if arg_parts else bin_part
+    return f"cd {cwd_part} && {cmd}"
 
 
 def make_runner(qmd: QmdConfig) -> Runner:
     """Build the default subprocess runner from config.
 
-    Honors ``wsl_wrap`` (Windows host -> WSL backend) and ``login_shell``
-    (``bash -lc`` for ``~`` expansion / login PATH). In direct mode the raw argv
-    is passed to ``subprocess`` (which quotes per-OS); in shell mode the command
-    is shell-quoted via :func:`build_shell_command`. Returns combined
-    stdout+stderr so JSON-on-stdout and progress-on-stderr are both captured.
+    * Honors ``wsl_wrap`` (Windows host -> WSL) and ``login_shell`` (``bash -lc``
+      with safe ``~`` expansion).
+    * Enforces ``qmd.timeout_seconds`` (``REQ-PRF-04``), raising :class:`QmdError`
+      with ``timed_out=True`` on expiration.
+    * Inspects ``proc.returncode`` on every call (``REQ-RET-07``), raising
+      :class:`QmdError` on any non-zero exit.
+    * Returns ``proc.stdout`` strictly separated from ``proc.stderr``
+      (``REQ-RET-07A``).
     """
+    timeout = qmd.timeout_seconds
+
     def runner(args: list[str]) -> str:
         if qmd.wsl_wrap or qmd.login_shell:
             cmd = build_shell_command(qmd, args)
             argv = (["wsl", "bash", "-lc", cmd] if qmd.wsl_wrap
                     else ["bash", "-lc", cmd])
-            proc = subprocess.run(argv, capture_output=True, text=True)
+            run_cwd = None
         else:
             argv = [qmd.bin, *args]
-            proc = subprocess.run(argv, capture_output=True, text=True, cwd=qmd.cwd)
-        return (proc.stdout or "") + (proc.stderr or "")
+            run_cwd = qmd.cwd
+        try:
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, cwd=run_cwd, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_s = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            )
+            err_s = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            )
+            raise QmdError(
+                f"qmd timed out after {timeout}s",
+                returncode=None,
+                stderr=err_s,
+                stdout=out_s,
+                timed_out=True,
+                timeout_seconds=timeout,
+            ) from exc
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        if proc.returncode != 0:
+            detail = stderr.strip() or stdout.strip() or f"exit status {proc.returncode}"
+            first_line = detail.splitlines()[0][:200]
+            raise QmdError(
+                f"qmd exited with status {proc.returncode}: {first_line}",
+                returncode=proc.returncode,
+                stderr=stderr,
+                stdout=stdout,
+                timed_out=False,
+            )
+        return stdout
     return runner
+
+
+def _error_payload(exc: Exception, *, tier: str | None = None) -> dict[str, Any]:
+    if isinstance(exc, QmdError):
+        payload = exc.to_dict()
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        payload = {
+            "error": f"qmd timed out after {exc.timeout}s",
+            "code": "timeout",
+            "timed_out": True,
+            "timeout_seconds": exc.timeout,
+            "returncode": None,
+            "stderr": "",
+        }
+    else:
+        payload = {
+            "error": f"{type(exc).__name__}: {exc}",
+            "code": "os_error",
+            "timed_out": False,
+            "timeout_seconds": None,
+            "returncode": None,
+            "stderr": "",
+        }
+    if tier is not None:
+        payload["tier"] = tier
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -197,22 +318,35 @@ def recall(query: str, *, qmd: Optional[QmdConfig] = None,
 
     Return shape::
 
-        {"hot": [{path, score}...], "cold": [...], "tiers": [...], "weak_hot": bool}
+        {"ok": bool, "hot": [...], "cold": [...], "tiers": [...],
+         "weak_hot": bool, "error": dict | None, "errors": [...]}
 
-    Cold is deduped against hot (path-normalized) then capped at ``cold_cap``.
+    Non-zero exits, timeouts, and OS errors are caught and returned as
+    structured failure records rather than silently treated as empty hits.
     """
     qmd = qmd or QmdConfig()
     runner = runner or make_runner(qmd)
+    errors: list[dict[str, Any]] = []
 
-    hot_raw = runner(hot_command(query, qmd))
-    hot_results = parse_results(hot_raw)
+    hot_raw = ""
+    hot_failed = False
+    try:
+        hot_raw = runner(hot_command(query, qmd))
+        hot_results = parse_results(hot_raw)
+    except (QmdError, OSError, subprocess.SubprocessError) as exc:
+        hot_results = []
+        hot_failed = True
+        errors.append(_error_payload(exc, tier="hot"))
 
-    if include_cold:
-        cold_raw = runner(cold_command(query, qmd))
-        cold_results = parse_results(cold_raw)
-        unique_cold = _dedup_cold(hot_results, cold_results)[: qmd.cold_cap]
-    else:
-        unique_cold = []
+    unique_cold: list[dict] = []
+    if include_cold and not hot_failed:
+        try:
+            cold_raw = runner(cold_command(query, qmd))
+            cold_results = parse_results(cold_raw)
+            unique_cold = _dedup_cold(hot_results, cold_results)[: qmd.cold_cap]
+        except (QmdError, OSError, subprocess.SubprocessError) as exc:
+            unique_cold = []
+            errors.append(_error_payload(exc, tier="cold"))
 
     tiers: list[str] = []
     if hot_results:
@@ -220,11 +354,16 @@ def recall(query: str, *, qmd: Optional[QmdConfig] = None,
     if unique_cold:
         tiers.append("cold")
 
+    first_error = errors[0] if errors else None
     return {
+        "ok": not errors,
         "hot": hot_results,
         "cold": unique_cold,
         "tiers": tiers,
-        "weak_hot": should_fallback(hot_raw, qmd.rerank_floor),
+        "weak_hot": True if hot_failed else should_fallback(hot_raw, qmd.rerank_floor),
+        "error": first_error,
+        "errors": errors,
+        "timed_out": any(bool(e.get("timed_out")) for e in errors),
     }
 
 
@@ -233,28 +372,42 @@ def reindex(*, qmd: Optional[QmdConfig] = None, runner: Optional[Runner] = None,
     """Run the incremental reindex via the generic executor.
 
     Dry-run (``apply=False``) returns the planned commands without calling qmd.
+    Subprocess failures and timeouts return a structured failure dict with
+    ``ok=False`` and ``error`` populated.
     """
     from ..core import reindex as _reindex  # local import avoids core<->adapter cycle
 
     qmd = qmd or QmdConfig()
     commands, labels = reindex_commands(qmd)
     run = runner or make_runner(qmd)
-    return _reindex.run(commands, runner=run, apply=apply, labels=labels)
+    try:
+        return _reindex.run(commands, runner=run, apply=apply, labels=labels)
+    except (QmdError, OSError, subprocess.SubprocessError) as exc:
+        payload = _error_payload(exc)
+        return {"ok": False, **payload}
 
 
 def probe(*, qmd: Optional[QmdConfig] = None,
           runner: Optional[Runner] = None) -> dict:
     """Best-effort availability check for ``doctor``.
 
-    Returns ``{"available": bool, "detail": str}``. Never raises — a missing
-    backend, missing WSL, or non-zero exit all resolve to ``available=False``.
+    Returns ``{"available": bool, "detail": str, ...}``. Never raises — a
+    missing backend, timeout, missing WSL, or non-zero exit all resolve to
+    ``available=False``.
     """
     qmd = qmd or QmdConfig()
     run = runner or make_runner(qmd)
     try:
         out = run(["--version"])
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"available": False, "detail": f"{type(exc).__name__}: {exc}"}
+    except (QmdError, OSError, subprocess.SubprocessError) as exc:
+        payload = _error_payload(exc)
+        return {
+            "available": False,
+            "detail": payload["error"],
+            "error": payload,
+            "timed_out": payload["timed_out"],
+            "returncode": payload["returncode"],
+        }
     out = (out or "").strip()
     if not out:
         return {"available": False, "detail": "no output from `qmd --version`"}

@@ -26,8 +26,8 @@ content into the working tree in the first place.
 When porting or extending the engine, the dangerous leaks are **inside code you
 write**, not just stray data files:
 
-* **No absolute corpus paths.** No `/mnt/c/...`, `C:\Users\...`, `/srv/...`
-  literals. Paths come from `EngineConfig`; defaults are `None`.
+* **No absolute corpus paths.** No OS home directory paths, Windows drive-mount
+  literals, or server mount paths. Paths come from `EngineConfig`; defaults are `None`.
 * **No backend host details.** Binary paths, mount roots, and WSL specifics live
   in `qmd` config, never as literals.
 * **No client / project / person identifiers.** Domain maps, id prefixes, and
@@ -71,10 +71,11 @@ very leak the sweep is meant to catch.
 ### Standing CI gate
 
 `.github/workflows/ci.yml` runs this sweep on every push/PR as a **blocking
-privacy gate**. It checks a generic baseline (private keys, AWS keys, real
-`/home`, `/Users`, and `C:\Users` paths) over `src`, `tests`, `examples`,
-`README.md`, and `pyproject.toml`. Because `grep` exits 0 on a match, the gate is
-wired so a hit **fails** the build.
+privacy gate**. It checks a generic baseline (PEM private keys, cloud/provider
+API key and token prefixes, and personal OS home or drive-mount paths) over
+`src/`, `tests/`, `docs/`, `examples/`, `README.md`, `CONTRIBUTING.md`, and
+`pyproject.toml`. Because `grep` exits 0 on a match, the gate is wired so a hit
+**fails** the build.
 
 To extend the gate with identifiers specific to *your* corpus **without putting
 them in the repo**, set a repository variable `PRIVACY_TOKENS` (a `grep -E`

@@ -63,13 +63,16 @@ def append(
     stage: str,
     reversible: bool = True,
     path_style: str = "native",
+    old_sha256: str | None = None,
+    new_sha256: str | None = None,
+    backup_abs: str | None = None,
 ) -> dict:
     """Append exactly ONE JSON line to ``manifest_path`` (created if absent).
 
     Returns the record that was written (useful for tests and callers that want
     to echo the logged action).
     """
-    record = {
+    record: dict[str, object] = {
         "op": op,
         "src_abs": _store(src_abs, path_style),
         "dst_abs": _store(dst_abs, path_style),
@@ -81,6 +84,12 @@ def append(
         "reversible": reversible,
         "reason": reason,
     }
+    if old_sha256 is not None:
+        record["old_sha256"] = old_sha256.upper()
+    if new_sha256 is not None:
+        record["new_sha256"] = new_sha256.upper()
+    if backup_abs is not None:
+        record["backup_abs"] = _store(backup_abs, path_style)
     os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
     with open(manifest_path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")

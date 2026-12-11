@@ -44,6 +44,7 @@ from dataclasses import dataclass, fields
 from typing import Any, Optional
 
 from ..utils import hashing, manifests
+from ..utils.paths import to_local
 
 # Schema tag stamped into every stored evidence document so a future reader can
 # detect and migrate the shape.
@@ -137,11 +138,10 @@ class IngestProvenance:
     cold_root: str
     manifest_path: str
     hot_candidate_root: Optional[str] = None
+    hot_root: Optional[str] = None
     received_from: str = ""
     received_at: str = ""
     path_style: str = "native"
-
-
 @dataclass
 class IngestReceipt:
     """The result of ingesting one record (echoed back, never an acceptance)."""
@@ -169,6 +169,7 @@ def ingest(
     sha256 link-back to the substrate authoritative record and is flagged advisory
     (never a truth source). Re-ingesting an identical record is a no-op.
     """
+    _validate_provenance_paths(provenance)
     receipts: list[IngestReceipt] = []
     for raw in records:
         rec = FeedEvidence.from_mapping(raw)
@@ -180,7 +181,25 @@ def ingest(
 # internals
 # --------------------------------------------------------------------------- #
 
+def _validate_provenance_paths(provenance: IngestProvenance) -> None:
+    """Reject ``hot_candidate_root`` resolving inside configured ``hot_root`` (REQ-SEC-02B)."""
+    if not provenance.hot_candidate_root or not provenance.hot_root:
+        return
+    hot_real = os.path.realpath(to_local(provenance.hot_root))
+    cand_real = os.path.realpath(to_local(provenance.hot_candidate_root))
+    try:
+        inside = os.path.commonpath([hot_real, cand_real]) == hot_real
+    except ValueError:
+        inside = False
+    if inside:
+        raise IngestError(
+            "hot_candidate_root must not resolve inside hot_root; "
+            "ungated advisory candidates cannot be staged into the trusted Hot Tier"
+        )
+
+
 def _ingest_one(rec: FeedEvidence, provenance: IngestProvenance) -> IngestReceipt:
+    _validate_provenance_paths(provenance)
     link_sha = _require_link_sha(rec)
     for name in _REQUIRED:
         if not str(getattr(rec, name)).strip():

@@ -76,6 +76,9 @@ def enqueue(queue_dir: str, *, source_path: str, source_sha: str,
     if instructions is None:
         instructions = DEFAULT_DISTILL_INSTRUCTIONS.format(
             faithfulness_floor=faithfulness_floor)
+    else:
+        instructions = instructions.replace(
+            "{faithfulness_floor}", str(faithfulness_floor))
     entry = {
         "source_path": source_path,
         "source_sha256": sha,

@@ -22,27 +22,43 @@ import yaml
 
 from ..models import DEFAULT_STATUS_MAP, DEFAULT_VALID_STATUSES
 from ..utils import manifests as _manifests
+from ..utils.frontmatter import normalize_newlines, parse_frontmatter
 from ..utils.hashing import sha256_file
 
-# Mojibake replacement table: latin-1 misread UTF-8 sequences -> correct Unicode.
+# Mojibake replacement table: UTF-8 bytes misread as Windows-1252 (cp1252) or
+# Latin-1 -> correct Unicode. Longer/compound sequences precede single-char ones.
 _MOJIBAKE_TABLE: list[tuple[str, str]] = [
-    ("\xe2\x80\x94", "—"),  # em dash
-    ("\xe2\x80\x93", "–"),  # en dash
-    ("\xe2\x80\x99", "’"),  # right single quote / apostrophe
-    ("\xe2\x80\x98", "‘"),  # left single quote
-    ("\xe2\x80\x9c", "“"),  # left double quote
-    ("\xe2\x80\x9d", "”"),  # right double quote
-    ("\xe2\x80\xa6", "…"),  # horizontal ellipsis
-    ("\xe2\x80\x8b", ""),        # zero-width space (remove)
-    ("\xc3\xa9", "\xe9"),        # e acute
-    ("\xc3\xa0", "\xe0"),        # a grave
-    ("\xc3\xb3", "\xf3"),        # o acute
-    ("\xc3\xbc", "\xfc"),        # u diaeresis
-    ("\xc2\xa0", " "),           # non-breaking space -> space
-    ("\xc2\xb7", "\xb7"),        # middle dot
-    ("�", ""),              # Unicode replacement char (remove)
+    # Windows-1252 (cp1252) misread UTF-8 sequences
+    ("\u00e2\u20ac\u201d", "\u2014"),   # â€” -> em dash (—)
+    ("\u00e2\u20ac\u201c", "\u2013"),   # â€“ -> en dash (–)
+    ("\u00e2\u20ac\u2122", "\u2019"),   # â€™ -> right single quote (’)
+    ("\u00e2\u20ac\u02dc", "\u2018"),   # â€˜ -> left single quote (‘)
+    ("\u00e2\u20ac\u0153", "\u201c"),   # â€œ -> left double quote (“)
+    ("\u00e2\u20ac\x9d", "\u201d"),     # â€<0x9d> -> right double quote (”)
+    ("\u00e2\u20ac\ufffd", "\u201d"),   # â€<U+FFFD> -> right double quote (”)
+    ("\u00e2\u20ac\u00a6", "\u2026"),   # â€¦ -> horizontal ellipsis (…)
+    ("\u00e2\u20ac\u00a2", "\u2022"),   # â€¢ -> bullet (•)
+    ("\u00e2\u20ac\u2039", ""),         # â€‹ -> zero-width space (remove)
+    ("\u00e2\u2020\u2019", "\u2192"),   # â†’ -> right arrow (→)
+    # Latin-1 misread UTF-8 sequences
+    ("\xe2\x80\x94", "\u2014"),         # em dash
+    ("\xe2\x80\x93", "\u2013"),         # en dash
+    ("\xe2\x80\x99", "\u2019"),         # right single quote / apostrophe
+    ("\xe2\x80\x98", "\u2018"),         # left single quote
+    ("\xe2\x80\x9c", "\u201c"),         # left double quote
+    ("\xe2\x80\x9d", "\u201d"),         # right double quote
+    ("\xe2\x80\xa6", "\u2026"),         # horizontal ellipsis
+    ("\xe2\x80\xa2", "\u2022"),         # bullet
+    ("\xe2\x80\x8b", ""),               # zero-width space (remove)
+    ("\xe2\x86\x92", "\u2192"),         # right arrow
+    ("\xc3\xa9", "\xe9"),               # e acute
+    ("\xc3\xa0", "\xe0"),               # a grave
+    ("\xc3\xb3", "\xf3"),               # o acute
+    ("\xc3\xbc", "\xfc"),               # u diaeresis
+    ("\xc2\xa0", " "),                  # non-breaking space -> space
+    ("\xc2\xb7", "\xb7"),               # middle dot
+    ("\ufffd", ""),                     # Unicode replacement char (remove)
 ]
-
 
 def apply_id_convention(fm: dict, fallback_slug: str, *,
                         id_prefix: str = "KB-",
@@ -122,17 +138,10 @@ def backfill_sources(fm: dict, extractions_json_path: str, db: str) -> dict:
 
 
 def _split_frontmatter(text: str) -> tuple[dict, str]:
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            try:
-                data = yaml.safe_load(text[4:end]) or {}
-            except yaml.YAMLError:
-                return {}, text
-            body = text[end + len("\n---\n"):]
-            if isinstance(data, dict):
-                return data, body
-    return {}, text
+    res = parse_frontmatter(text)
+    if res.has_frontmatter and res.valid:
+        return res.data, res.body
+    return {}, normalize_newlines(text)
 
 
 def normalize_file(text: str, fallback_slug: str,
@@ -141,20 +150,30 @@ def normalize_file(text: str, fallback_slug: str,
                    valid_statuses: list[str] | None = None,
                    status_map: dict[str, str] | None = None,
                    default_status: str = "seeded") -> str:
-    """Normalize a single markdown file's text (encoding + frontmatter)."""
-    text = repair_encoding(text)
-    fm, body = _split_frontmatter(text)
-    if not fm and not text.startswith("---\n"):
-        return text
-    if not fm:
-        return text
-    fm = apply_id_convention(fm, fallback_slug, id_prefix=id_prefix,
+    """Normalize a single markdown file's text (encoding + LF/CRLF frontmatter)."""
+    repaired = repair_encoding(text)
+    fm_res = parse_frontmatter(repaired)
+    if not fm_res.has_frontmatter or not fm_res.valid or not fm_res.data:
+        return repaired
+    fm = apply_id_convention(fm_res.data, fallback_slug, id_prefix=id_prefix,
                              valid_statuses=valid_statuses, status_map=status_map,
                              default_status=default_status)
     if extractions_json_path and db:
         fm = backfill_sources(fm, extractions_json_path, db)
     fm_yaml = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).rstrip("\n")
-    return "---\n" + fm_yaml + "\n---\n\n" + body.lstrip("\n")
+    return "---\n" + fm_yaml + "\n---\n\n" + fm_res.body.lstrip("\n")
+
+
+def _write_backup(hot_root: str, abs_path: str, old_sha: str, backup_dir: str) -> str:
+    """Persist an immutable pre-rewrite backup copy under ``backup_dir``."""
+    rel = os.path.relpath(abs_path, hot_root)
+    stem, ext = os.path.splitext(rel)
+    dst = os.path.abspath(os.path.join(backup_dir, f"{stem}-{old_sha[:8].lower()}{ext}"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if not os.path.exists(dst):
+        with open(abs_path, "rb") as src_fh, open(dst, "wb") as dst_fh:
+            dst_fh.write(src_fh.read())
+    return dst
 
 
 def run(hot_root: str, db: str | None, manifest_path: str, apply: bool = False, *,
@@ -163,17 +182,22 @@ def run(hot_root: str, db: str | None, manifest_path: str, apply: bool = False, 
         valid_statuses: list[str] | None = None,
         status_map: dict[str, str] | None = None,
         default_status: str = "seeded",
+        backup_dir: str | None = None,
         path_style: str = "native") -> list[dict]:
     """Walk ``hot_root/**/*.md``, normalize each file, return a plan list.
 
     Skips ``_inbox/`` directories and ``README.md``. On ``apply=True`` writes
-    normalized content back and appends a manifest entry per changed file.
+    normalized content back and appends a manifest entry per changed file
+    recording both ``old_sha256`` and ``new_sha256`` (``REQ-REL-03A``). Logs
+    ``reversible=True`` solely when a pre-rewrite cold backup snapshot is
+    persisted via ``backup_dir``; otherwise logs ``reversible=False``
+    (``REQ-REL-03``).
     """
     plan: list[dict] = []
     for dirpath, dirnames, filenames in os.walk(hot_root):
         dirnames[:] = [d for d in dirnames if d != "_inbox"]
         for name in sorted(filenames):
-            if name == "README.md" or not name.endswith(".md"):
+            if name == "README.md" or not name.lower().endswith(".md"):
                 continue
             abs_path = os.path.join(dirpath, name)
             slug = os.path.splitext(name)[0].lower().replace(" ", "-")
@@ -187,18 +211,34 @@ def run(hot_root: str, db: str | None, manifest_path: str, apply: bool = False, 
                 original, slug, ext_path, db, id_prefix=id_prefix,
                 valid_statuses=valid_statuses, status_map=status_map,
                 default_status=default_status)
-            entry = {"path": abs_path, "slug": slug,
-                     "changed": normalized != original}
+            entry: dict[str, object] = {
+                "path": abs_path,
+                "slug": slug,
+                "changed": normalized != original,
+            }
             plan.append(entry)
             if apply and entry["changed"]:
+                old_sha = sha256_file(abs_path)
+                backup_abs: str | None = None
+                if backup_dir:
+                    backup_abs = _write_backup(hot_root, abs_path, old_sha, backup_dir)
                 with open(abs_path, "w", encoding="utf-8") as f:
                     f.write(normalized)
                 new_sha = sha256_file(abs_path)
                 size = os.path.getsize(abs_path)
+                entry["old_sha256"] = old_sha
+                entry["new_sha256"] = new_sha
+                if backup_abs is not None:
+                    entry["backup_abs"] = backup_abs
                 _manifests.append(
                     manifest_path, op="normalize", src_abs=abs_path,
                     dst_abs=abs_path, sha256=new_sha, size_bytes=size,
                     reason="normalize-hot: id-convention+status-enum+encoding-repair",
-                    stage="normalize", reversible=True, path_style=path_style,
+                    stage="normalize",
+                    reversible=backup_abs is not None,
+                    path_style=path_style,
+                    old_sha256=old_sha,
+                    new_sha256=new_sha,
+                    backup_abs=backup_abs,
                 )
     return plan

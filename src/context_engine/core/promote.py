@@ -33,6 +33,7 @@ from ..utils.frontmatter import (
     normalize_newlines,
     parse_frontmatter,
 )
+from ..utils.secrets import scan_secrets
 from . import chunk_lint, gatecalc
 
 DEFAULT_FAITHFULNESS_FLOOR = 0.90
@@ -74,6 +75,15 @@ def promote(inbox_path: str, hot_root: str, manifest_path: str, *,
     with open(inbox_path, "r", encoding="utf-8", errors="replace") as fh:
         text = fh.read()
 
+    # Gate 0 — block high-confidence secrets before entering Hot Tier (REQ-SEC-04A).
+    secret_hits = scan_secrets(text)
+    if secret_hits:
+        cats = ", ".join(h["category"] for h in secret_hits)
+        raise PromotionError(
+            f"secret_detected: candidate matches high-confidence secret pattern(s) ({cats})",
+            category="secret_detected",
+        )
+
     # Gate 1 — chunk_lint must pass (normalize CRLF -> LF before section checks).
     flags = chunk_lint.lint_text(
         normalize_newlines(text),
@@ -82,8 +92,6 @@ def promote(inbox_path: str, hot_root: str, manifest_path: str, *,
     )
     if flags:
         raise PromotionError(f"chunk_lint failed ({len(flags)} flags): {flags[:3]}")
-
-    # Gate 2 — fresh gate verdict from artifact bytes, verified sources, active policy.
     # Pre-existing .gate.json sidecars are never read as authority.
     try:
         report = gatecalc.evaluate(

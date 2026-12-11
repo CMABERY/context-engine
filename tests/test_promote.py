@@ -426,3 +426,38 @@ def test_cadence_same_name_inbox_reuse_evaluates_newcomer_freshly(synth_corpus):
     assert not os.path.exists(repaired + ".gate.json")
     rows = [json.loads(line) for line in open(mp_rep, encoding="utf-8") if line.strip()]
     assert "coverage=" in rows[-1]["reason"]
+
+
+def test_promote_blocks_secret_detected_and_leaves_hot_unchanged(tmp_path):
+    # REQ-SEC-04A: synthetic secrets assembled dynamically so test source passes CI privacy gate
+    hot = tmp_path / "_hot"
+    hot.mkdir()
+    mp = str(tmp_path / "m.jsonl")
+
+    pem_tok = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvgIBADANBg\n-----END " + "PRIVATE KEY-----"
+    aws_tok = "AKIA" + "IOSFODNN7EXAMPLE"
+    gh_classic_tok = "gh" + "p_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    api_tok = "api_key: " + "secretValueForTesting1234567890"
+
+    for idx, secret in enumerate((pem_tok, aws_tok, gh_classic_tok, api_tok)):
+        src_path, src_sha = _make_source(
+            tmp_path, f"Note containing {secret}", name=f"secret_src_{idx}.md"
+        )
+        art = _stage(
+            tmp_path,
+            source_path=src_path,
+            source_sha=src_sha,
+            name=f"secret_art_{idx}.md",
+            body=(
+                f"---\nid: KB-sec-{idx}\ntype: reference-note\nstatus: seeded\n"
+                f"sources:\n  - sha256: {src_sha}\n    path: {src_path}\n---\n\n"
+                f"# Secret\n\n## Section\nNote containing {secret}\n"
+            ),
+        )
+        with pytest.raises(PromotionError, match="secret_detected") as exc_info:
+            promote.promote(art, str(hot), mp)
+        assert exc_info.value.category == "secret_detected"
+        assert os.path.exists(art)
+    # Hot Tier remains completely untouched
+    assert list(hot.rglob("*")) == []
+    assert not os.path.exists(mp)

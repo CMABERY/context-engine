@@ -14,7 +14,12 @@ from __future__ import annotations
 import os
 import re
 
-from ..models import DEFAULT_EXPORT_PREFIXES, DEFAULT_GENERIC_STEMS
+from ..models import (
+    DEFAULT_EXPORT_PREFIXES,
+    DEFAULT_GENERIC_STEMS,
+    DEFAULT_NEAR_DUP_THRESHOLD,
+)
+from ..utils.frontmatter import normalize_newlines, parse_frontmatter
 from ._cold_move import (
     execute_safe_cold_move,
     has_any_symlink_ancestor,
@@ -23,9 +28,7 @@ from ._cold_move import (
 
 # Trailing version marker: " (N)" just before extension or at end of stem.
 _VERSION_RE = re.compile(r"\s*\(\d+\)$")
-_FRONTMATTER_RE = re.compile(r"^\s*---\s*\n.*?\n---\s*\n", re.DOTALL)
 _FENCED_CODE_RE = re.compile(r"```[^\n]*\n.*?```", re.DOTALL)
-
 
 def _is_generic(filename: str, generic_stems: set[str]) -> bool:
     """Return True if filename's basename stem is a generic name to skip."""
@@ -36,20 +39,29 @@ def _is_generic(filename: str, generic_stems: set[str]) -> bool:
     return stem.lower() in generic_stems
 
 
-def normalize_title(filename: str, export_prefixes: list[str] | None = None) -> str:
+def normalize_title(
+    filename: str,
+    export_prefixes: list[str] | None = None,
+    *,
+    strip_prefixes: list[str] | None = None,
+) -> str:
     """Normalize a filename to a canonical form for title-bucket comparison.
 
-    Strips extension, a trailing ``(N)`` marker, a single leading ``x``, and a
-    leading export prefix; lowercases; collapses non-alphanumerics to spaces.
+    Strips extension, a trailing ``(N)`` marker, any explicitly configured
+    ``strip_prefixes`` (empty by default, ``REQ-GOV-08``), and a leading export
+    prefix; lowercases; collapses non-alphanumerics to spaces.
     """
     prefixes = export_prefixes if export_prefixes is not None else DEFAULT_EXPORT_PREFIXES
+    custom_prefixes = [str(p).lower() for p in (strip_prefixes or []) if p]
     stem, _, _ext = filename.rpartition(".")
     if not stem:
         stem = filename
     stem = _VERSION_RE.sub("", stem)
     stem = stem.lower()
-    if stem.startswith("x") and len(stem) > 1:
-        stem = stem[1:]
+    for cp in custom_prefixes:
+        if stem.startswith(cp) and len(stem) > len(cp):
+            stem = stem[len(cp):]
+            break
     for prefix in prefixes:
         if stem.startswith(prefix):
             stem = stem[len(prefix):]
@@ -61,16 +73,16 @@ def normalize_title(filename: str, export_prefixes: list[str] | None = None) -> 
 def shingles(text: str, k: int = 5) -> set[str]:
     """Return set of k-word shingles over whitespace-normalized lowercased tokens.
 
-    Strips YAML frontmatter and fenced code blocks before shingling. Empty or
-    short text returns an empty set safely.
+    Strips YAML frontmatter (LF/CRLF-safe) and fenced code blocks before shingling.
+    Empty or short text returns an empty set safely.
     """
-    text = _FRONTMATTER_RE.sub("", text)
-    text = _FENCED_CODE_RE.sub("", text)
-    tokens = text.lower().split()
+    fm = parse_frontmatter(text)
+    body = fm.body if (fm.has_frontmatter and fm.valid) else normalize_newlines(text)
+    body = _FENCED_CODE_RE.sub("", body)
+    tokens = body.lower().split()
     if len(tokens) < k:
         return set()
     return {" ".join(tokens[i: i + k]) for i in range(len(tokens) - k + 1)}
-
 
 def jaccard(a: set, b: set) -> float:
     """Jaccard similarity |a∩b| / |a∪b|. Returns 0.0 if both sets are empty."""
@@ -95,9 +107,10 @@ class _UnionFind:
             self._parent[ry] = rx
 
 
-def find_clusters(paths: list[str], threshold: float = 0.80, *,
+def find_clusters(paths: list[str], threshold: float = DEFAULT_NEAR_DUP_THRESHOLD, *,
                   export_prefixes: list[str] | None = None,
-                  generic_stems: list[str] | None = None) -> list[list[str]]:
+                  generic_stems: list[str] | None = None,
+                  strip_prefixes: list[str] | None = None) -> list[list[str]]:
     """Find near-duplicate clusters among ``paths``.
 
     Returns only clusters with >=2 members, each a sorted list of paths. Files
@@ -108,7 +121,11 @@ def find_clusters(paths: list[str], threshold: float = 0.80, *,
     for path in paths:
         if _is_generic(os.path.basename(path), stems):
             continue
-        key = normalize_title(os.path.basename(path), export_prefixes)
+        key = normalize_title(
+            os.path.basename(path),
+            export_prefixes,
+            strip_prefixes=strip_prefixes,
+        )
         buckets.setdefault(key, []).append(path)
 
     all_clusters: list[list[str]] = []
@@ -137,21 +154,27 @@ def find_clusters(paths: list[str], threshold: float = 0.80, *,
     return all_clusters
 
 
-def pick_canonical(cluster: list[str]) -> tuple[str, list[str]]:
+def pick_canonical(
+    cluster: list[str],
+    *,
+    penalize_prefixes: list[str] | None = None,
+) -> tuple[str, list[str]]:
     """Choose the keeper from a cluster of near-duplicate paths.
 
-    Preference (ascending sort key, first = best): non-``x`` basename, then larger
-    file, then lexicographically smallest path. Returns ``(canonical, losers)``.
+    Preference (ascending sort key, first = best): non-penalized basename (only
+    when ``penalize_prefixes`` is explicitly configured, ``REQ-GOV-08``), then
+    larger file, then lexicographically smallest path. Returns ``(canonical, losers)``.
     """
+    penalized = tuple(str(p).lower() for p in (penalize_prefixes or []) if p)
+
     def _sort_key(path: str):
-        basename = os.path.basename(path)
-        is_x = 1 if basename.startswith("x") else 0
+        basename = os.path.basename(path).lower()
+        is_penalized = 1 if (penalized and basename.startswith(penalized)) else 0
         size = os.path.getsize(path) if os.path.exists(path) else 0
-        return (is_x, -size, path)
+        return (is_penalized, -size, path)
 
     ordered = sorted(cluster, key=_sort_key)
     return ordered[0], sorted(ordered[1:])
-
 
 def _scan_md(roots: list[str]) -> list[str]:
     found: list[str] = []
@@ -183,9 +206,11 @@ def _matching_root(path: str, roots_abs: list[str], fallback: str) -> str:
 
 
 def run(roots: list[str], cold_dir: str, manifest_path: str,
-        threshold: float = 0.80, apply: bool = False, *,
+        threshold: float = DEFAULT_NEAR_DUP_THRESHOLD, apply: bool = False, *,
         export_prefixes: list[str] | None = None,
         generic_stems: list[str] | None = None,
+        strip_prefixes: list[str] | None = None,
+        penalize_prefixes: list[str] | None = None,
         path_style: str = "native") -> list[dict]:
     """Scan roots for ``*.md``, find near-dup clusters, plan (or execute) merges.
 
@@ -202,7 +227,8 @@ def run(roots: list[str], cold_dir: str, manifest_path: str,
     base = _common_base(all_paths)
     clusters = find_clusters(all_paths, threshold=threshold,
                              export_prefixes=export_prefixes,
-                             generic_stems=generic_stems)
+                             generic_stems=generic_stems,
+                             strip_prefixes=strip_prefixes)
     plan: list[dict] = []
     for cluster in clusters:
         real_members = [
@@ -225,7 +251,9 @@ def run(roots: list[str], cold_dir: str, manifest_path: str,
                 ],
             })
             continue
-        canonical, real_losers = pick_canonical(real_members)
+        canonical, real_losers = pick_canonical(
+            real_members, penalize_prefixes=penalize_prefixes
+        )
         losers = sorted(real_losers + sym_members)
         dst_map: dict[str, str] = {}
         skipped: list[dict] = []

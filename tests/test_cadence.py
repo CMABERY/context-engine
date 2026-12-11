@@ -208,3 +208,127 @@ def test_cadence_run_records_near_dup_collision_in_near_dup_skipped(synth_corpus
         assert fh.read() == "KEEP BASE 2\n"
     with open(suff_cold2, encoding="utf-8") as fh:
         assert fh.read() == "KEEP SUFFIX 2\n"
+
+
+def test_detect_readonly_does_not_create_absent_manifests_dir(tmp_path):
+    # REQ-IF-01: detect_readonly performs zero writes even when manifests_dir is absent
+    from context_engine.models import EngineConfig
+
+    org = tmp_path / "_org"
+    live = org / "live"
+    hot = org / "_hot"
+    held = org / "_held"
+    prov = org / "_provenance_missing"
+    live.mkdir(parents=True)
+    hot.mkdir(parents=True)
+    held.mkdir(parents=True)
+    (live / "doc.md").write_text("# Doc\n\n## S\nbody\n", encoding="utf-8")
+
+    cfg = EngineConfig(
+        org_root=str(org),
+        live_roots=[str(live)],
+        hot_root=str(hot),
+        held_root=str(held),
+        inbox_dir=str(hot / "_inbox"),
+        manifests_dir=str(prov),
+        index_db=str(prov / "INDEX.sqlite"),
+    )
+    found = cadence.detect_readonly(cfg)
+    assert len(found) == 1
+    assert not prov.exists()
+    assert not (hot / "_inbox").exists()
+
+
+def test_policy_propagation_across_delta_route_queue_and_audit(synth_corpus):
+    # REQ-GOV-07: propagate exclude_globs, distill_instructions, archetype_type_map,
+    # domain_map, near_dup_threshold, chunk_max_chars uniformly
+    from context_engine.audit import hot_surface
+    from context_engine.core import distill_queue
+
+    cfg, _ = synth_corpus
+    cfg = cfg.with_overrides(
+        near_dup_threshold=0.85,
+        chunk_max_chars=2400,
+        chunk_max_est_tokens=600,
+        exclude_globs=list(cfg.exclude_globs) + ["**/skip_me/**"],
+        distill_instructions="CUSTOM DISTILL (floor={faithfulness_floor})",
+        archetype_type_map={
+            **cfg.archetype_type_map,
+            "EXPLORATORY_CHAT": "custom-chat",
+        },
+        domain_map={
+            **cfg.domain_map,
+            "custom-chat": "custom-chats",
+        },
+    )
+    live = cfg.live_roots[0]
+    os.makedirs(os.path.join(live, "skip_me"), exist_ok=True)
+    with open(os.path.join(live, "skip_me", "ignored.md"), "w", encoding="utf-8") as fh:
+        fh.write("# Ignored\n\n## S\nshould never be detected\n")
+    with open(os.path.join(live, "note.md"), "w", encoding="utf-8") as fh:
+        fh.write("# Note\n\n## S\nclean body under 2400 chars\n")
+    with open(os.path.join(live, "chat.md"), "w", encoding="utf-8") as fh:
+        fh.write("## Prompt\nq1\n## Response\na1\n## Prompt\nq2\n## Response\na2\n")
+
+    summary = cadence.run(cfg, apply=True, runner=_fake_reindex_runner)
+    # skip_me/ignored.md was excluded by delta
+    assert summary["new"] == 2
+    assert summary["promoted"] == 1
+    assert summary["queued"] == 1
+    assert summary["failures"] == []
+
+    queued = distill_queue.list_queue(cfg.queue_dir)
+    assert len(queued) == 1
+    assert queued[0]["instructions"] == "CUSTOM DISTILL (floor=0.9)"
+    assert queued[0]["archetype"] == "EXPLORATORY_CHAT"
+    assert queued[0]["suggested_domain"] == "custom-chats"
+
+    report = hot_surface.audit_hot(
+        cfg.hot_root,
+        domain_map=cfg.domain_map,
+        oversize_bytes=cfg.oversize_bytes,
+        near_dup_threshold=cfg.near_dup_threshold,
+        max_est_tokens=cfg.chunk_max_est_tokens,
+        max_chars=cfg.chunk_max_chars,
+        export_prefixes=cfg.export_prefixes,
+        generic_stems=cfg.generic_stems,
+        strip_prefixes=cfg.near_dup_strip_prefixes,
+    )
+    assert report["verdict"] == "PASS"
+
+
+def test_cadence_isolates_malformed_yaml_inbox_artifact_and_promotes_valid_sibling(
+    synth_corpus,
+):
+    # REQ-REL-04: malformed YAML inbox artifact recorded in failures while valid sibling promotes
+    from context_engine.utils import hashing
+
+    cfg, _ = synth_corpus
+    live = cfg.live_roots[0]
+    valid_src = os.path.join(live, "good_src.md")
+    with open(valid_src, "w", encoding="utf-8") as fh:
+        fh.write("Budget is $100.\n")
+    valid_sha = hashing.sha256_file(valid_src)
+    cadence.baseline(cfg, apply=True)
+
+    # Stage malformed YAML artifact + valid artifact (with corrupt sibling .gate.json)
+    bad_art = os.path.join(cfg.inbox_dir, "00_malformed.md")
+    with open(bad_art, "w", encoding="utf-8") as fh:
+        fh.write("---\nfoo: [unclosed\n---\n\n# Bad\n\n## S\nbody\n")
+
+    good_art = os.path.join(cfg.inbox_dir, "01_valid.md")
+    with open(good_art, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"---\nid: KB-good\ntype: reference-note\nstatus: seeded\n"
+            f"sources:\n  - sha256: {valid_sha}\n    path: {valid_src}\n---\n\n"
+            "# Good\n\n## S\nBudget is $100.\n"
+        )
+    # Corrupt .gate.json on valid sibling must be ignored and recomputed freshly (REQ-GOV-04A)
+    with open(good_art + ".gate.json", "w", encoding="utf-8") as fh:
+        fh.write("{corrupt json")
+
+    summary = cadence.run(cfg, apply=True, runner=_fake_reindex_runner)
+    assert summary["promoted"] == 1
+    assert os.path.exists(os.path.join(cfg.hot_root, "reference", "01_valid.md"))
+    assert len(summary["failures"]) == 1
+    assert summary["failures"][0]["artifact"] == "00_malformed.md"

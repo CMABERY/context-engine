@@ -10,8 +10,16 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
+from collections.abc import Iterable
 
 _READ_CHUNK = 1 << 20  # 1 MiB
+DEFAULT_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+    "_provenance",
+})
 
 
 def sha256_file(path: str) -> str:
@@ -45,19 +53,80 @@ def _excluded(rel_posix: str, exclude_globs: list[str]) -> bool:
     return False
 
 
-def scan(root: str, exclude_globs: list[str] | None = None) -> dict[str, list[str]]:
-    """Walk ``root``, hash every non-excluded file, return sha256 -> sorted abs paths.
+def dir_excluded(rel_dir_posix: str, exclude_globs: list[str]) -> bool:
+    """Return True iff the directory at ``rel_dir_posix`` should be pruned before descending.
 
-    ``exclude_globs`` are fnmatch'd against the path relative to ``root`` with
-    forward slashes, e.g. ``"**/.venv/**"``, ``"_provenance/*"``.
+    Matches default skipped directory names (``.git``, ``.venv``, ``node_modules``,
+    ``__pycache__``, ``_provenance``) and directory-scoped ``exclude_globs`` such
+    as ``**/.venv/**``, ``Archives/**``, ``skip_dir/``, or ``skip_dir/*``.
     """
-    exclude_globs = exclude_globs or []
+    norm = rel_dir_posix.strip("/")
+    if not norm or norm == ".":
+        return False
+    base = norm.rsplit("/", 1)[-1]
+    if base in DEFAULT_SKIP_DIRS:
+        return True
+    for pat in exclude_globs:
+        p = pat.strip()
+        if not p:
+            continue
+        if p.endswith("/**") or p.endswith("/*"):
+            dir_pat = p.rsplit("/", 1)[0]
+            if fnmatch.fnmatch(norm, dir_pat):
+                return True
+            if dir_pat.startswith("**/") and fnmatch.fnmatch(norm, dir_pat[3:]):
+                return True
+        elif p.endswith("/"):
+            dir_pat = p.rstrip("/")
+            if fnmatch.fnmatch(norm, dir_pat):
+                return True
+            if dir_pat.startswith("**/") and fnmatch.fnmatch(norm, dir_pat[3:]):
+                return True
+        elif "/" not in p and "*" not in p and "?" not in p and "[" not in p:
+            if base == p:
+                return True
+        if fnmatch.fnmatch(norm + "/", p):
+            return True
+        if p.startswith("**/") and fnmatch.fnmatch(norm + "/", p[3:]):
+            return True
+    return False
+
+
+def scan(
+    root: str,
+    exclude_globs: list[str] | None = None,
+    *,
+    extensions: Iterable[str] | None = None,
+) -> dict[str, list[str]]:
+    """Walk ``root``, pruning excluded directories and pre-filtering extensions before hashing.
+
+    Returns ``{sha256_upper: sorted_abs_paths}``.
+    ``exclude_globs`` are fnmatch'd against paths relative to ``root`` with
+    forward slashes (e.g. ``"**/.venv/**"``, ``"_provenance/**"``).
+    ``extensions`` (if provided) restricts hashing to filenames ending with one
+    of the case-insensitive extensions (e.g. ``(".md",)``).
+    """
+    exclude_globs = list(exclude_globs or [])
+    exts = (
+        tuple(e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions)
+        if extensions is not None
+        else None
+    )
     buckets: dict[str, list[str]] = {}
     root_abs = os.path.abspath(root)
-    for dirpath, _dirnames, filenames in os.walk(root_abs):
+    for dirpath, dirnames, filenames in os.walk(root_abs):
+        rel_dir_base = os.path.relpath(dirpath, root_abs).replace(os.sep, "/")
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            rel_sub = d if rel_dir_base == "." else f"{rel_dir_base}/{d}"
+            if not dir_excluded(rel_sub, exclude_globs):
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for name in filenames:
+            if exts is not None and not name.lower().endswith(exts):
+                continue
             full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root_abs).replace(os.sep, "/")
+            rel = name if rel_dir_base == "." else f"{rel_dir_base}/{name}"
             if _excluded(rel, exclude_globs):
                 continue
             try:

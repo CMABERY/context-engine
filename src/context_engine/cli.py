@@ -182,12 +182,20 @@ def cmd_cadence(args) -> int:
         print(f"=== cadence {mode} ===")
         for k, v in summary.items():
             print(f"  {k}: {v}")
+    if apply:
+        has_failures = bool(summary.get("failures"))
+        reindex_info = summary.get("reindex")
+        has_reindex_error = (
+            isinstance(reindex_info, dict) and bool(reindex_info.get("error"))
+        )
+        if has_failures or has_reindex_error:
+            return 1
     return 0
 
 
 def cmd_pack(args) -> int:
     from .adapters import qmd as qmd_adapter
-    from .packs.compiler import compile_pack
+    from .packs.compiler import compile_pack_data
     from .packs.templates import ROLES
 
     cfg = load_or_find(args.config)
@@ -221,21 +229,28 @@ def cmd_pack(args) -> int:
     # still render (against synthetic fixtures / offline) with a stated risk.
     probe = qmd_adapter.probe(qmd=cfg.qmd)
     if probe["available"]:
-        markdown = compile_pack(request, config=cfg)
+        payload = compile_pack_data(request, config=cfg)
     else:
         request.risks.append(
             "Recall backend unavailable at compile time; hot/cold sections are "
             "empty. Re-run with a configured qmd backend for live retrieval.")
-        markdown = compile_pack(
+        payload = compile_pack_data(
             request, config=cfg,
             recall_results={"hot": [], "cold": [], "tiers": [], "weak_hot": True})
 
+    markdown = payload["markdown"]
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
             fh.write(markdown)
-        print(f"wrote context pack -> {args.out}")
+        if args.json:
+            _emit({**payload, "out": args.out}, True)
+        else:
+            print(f"wrote context pack -> {args.out}")
     else:
-        sys.stdout.write(markdown)
+        if args.json:
+            _emit(payload, True)
+        else:
+            sys.stdout.write(markdown)
     return 0
 
 
@@ -247,9 +262,18 @@ def cmd_audit(args) -> int:
         print(f"error: unknown audit target {args.target!r}", file=sys.stderr)
         return 2
     _need(cfg, "hot_root")
+    assert cfg.hot_root is not None
     report = hot_surface.audit_hot(
-        cfg.hot_root, domain_map=cfg.domain_map, oversize_bytes=cfg.oversize_bytes,
-        export_prefixes=cfg.export_prefixes, generic_stems=cfg.generic_stems)
+        cfg.hot_root,
+        domain_map=cfg.domain_map,
+        oversize_bytes=cfg.oversize_bytes,
+        near_dup_threshold=cfg.near_dup_threshold,
+        max_est_tokens=cfg.chunk_max_est_tokens,
+        max_chars=cfg.chunk_max_chars,
+        export_prefixes=cfg.export_prefixes,
+        generic_stems=cfg.generic_stems,
+        strip_prefixes=cfg.near_dup_strip_prefixes,
+    )
     if args.json:
         _emit(report, True)
     else:
@@ -258,7 +282,6 @@ def cmd_audit(args) -> int:
         for rule, n in sorted(report["findings_by_rule"].items()):
             print(f"  {n:>4}  {rule}")
     return 0 if report["verdict"] == "PASS" else 1
-
 
 # ---------------------------------------------------------------------------
 # Parser

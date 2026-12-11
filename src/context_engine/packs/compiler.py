@@ -364,15 +364,19 @@ def render_pack(*, project: str, role: str, task: str, objective: str,
     return "\n".join(parts).rstrip() + "\n"
 
 
-def compile_pack(request: PackRequest, *, config: Optional[EngineConfig] = None,
-                 recall_runner=None, recall_results: Optional[dict] = None,
-                 ) -> str:
-    """Compile a context pack for ``request``.
+def compile_pack_data(
+    request: PackRequest,
+    *,
+    config: Optional[EngineConfig] = None,
+    recall_runner=None,
+    recall_results: Optional[dict] = None,
+) -> dict[str, Any]:
+    """Compile a context pack and return a redacted structured payload + Markdown.
 
-    Validates ``request.max_admissibility`` and ``request.role`` prior to any
-    recall call. When ``recall_results`` is omitted, runs recall via the qmd
-    adapter (skipping cold recall when ``spec.include_cold`` is False) and
-    hydrates every live hit directly from on-disk bytes.
+    Enforces ``REQ-PCK-03`` and ``REQ-IF-03B``: excluded hits are reported solely
+    as aggregate per-tier counts (``excluded_counts`` and redacted exclusion
+    notes), omitting every excluded path, title, snippet, identifier, digest,
+    and label from all structured fields and rendered Markdown.
     """
     config = config or EngineConfig()
     max_admissibility = validate_admissibility(request.max_admissibility)
@@ -421,18 +425,65 @@ def compile_pack(request: PackRequest, *, config: Optional[EngineConfig] = None,
     hot = hot_hits[: request.max_hot]
     cold = cold_hits[: request.max_cold] if spec.include_cold else []
     weak_hot = bool(recall_results.get("weak_hot", False))
+    cold_excluded_reported = cold_excluded if spec.include_cold else 0
 
     exclusions = (
         list(spec.default_exclusions)
         + list(request.exclusions)
         + _redacted_exclusion_note("hot", hot_excluded)
-        + (_redacted_exclusion_note("cold", cold_excluded) if spec.include_cold else [])
+        + (_redacted_exclusion_note("cold", cold_excluded_reported) if spec.include_cold else [])
     )
+    risks = list(request.risks)
+    if recall_results.get("error"):
+        risks.append(
+            "Recall backend reported an error during retrieval; results may be incomplete."
+        )
     objective = request.objective or (
         f"Equip the {request.role} agent to act on the task using governed memory.")
 
-    return render_pack(
+    markdown = render_pack(
         project=request.project, role=request.role, task=request.task,
         objective=objective, hot=hot, cold=cold, exclusions=exclusions,
-        assumptions=list(request.assumptions), risks=list(request.risks),
+        assumptions=list(request.assumptions), risks=risks,
         role_spec=spec, weak_hot=weak_hot)
+
+    return {
+        "project": request.project,
+        "role": request.role,
+        "task": request.task,
+        "objective": objective,
+        "max_admissibility": max_admissibility,
+        "include_cold": spec.include_cold,
+        "cold_reason": spec.cold_reason,
+        "hot": hot,
+        "cold": cold,
+        "excluded_counts": {
+            "hot": hot_excluded,
+            "cold": cold_excluded_reported,
+        },
+        "exclusions": exclusions,
+        "assumptions": list(request.assumptions),
+        "risks": risks,
+        "weak_hot": weak_hot,
+        "verification_requirements": list(spec.verification_requirements),
+        "next_action": spec.next_action.format(task=request.task, project=request.project),
+        "markdown": markdown,
+    }
+
+
+def compile_pack(request: PackRequest, *, config: Optional[EngineConfig] = None,
+                 recall_runner=None, recall_results: Optional[dict] = None,
+                 ) -> str:
+    """Compile a context pack for ``request``.
+
+    Validates ``request.max_admissibility`` and ``request.role`` prior to any
+    recall call. When ``recall_results`` is omitted, runs recall via the qmd
+    adapter (skipping cold recall when ``spec.include_cold`` is False) and
+    hydrates every live hit directly from on-disk bytes.
+    """
+    return str(compile_pack_data(
+        request,
+        config=config,
+        recall_runner=recall_runner,
+        recall_results=recall_results,
+    )["markdown"])
