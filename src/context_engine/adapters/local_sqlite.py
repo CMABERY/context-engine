@@ -291,18 +291,38 @@ def _default_fastembed_embedder(model_name: str) -> Embedder:
 
 
 def _atomic_replace_with_retry(src: str, dst: str, busy_timeout_ms: int) -> None:
-    """Atomically replace ``dst`` with ``src``, retrying transient Windows locks."""
-    deadline = time.monotonic() + max(busy_timeout_ms / 1000.0, 5.0)
-    delay = 0.01
-    while True:
+    """Atomically replace ``dst`` with ``src``.
+
+    Uses :func:`os.replace` on POSIX and uncontended Windows paths. On Windows,
+    if concurrent readers hold ``dst`` open so NTFS refuses ``os.replace``,
+    falls back to SQLite's transactional :meth:`sqlite3.Connection.backup`
+    under ``PRAGMA busy_timeout`` so active readers never stall or error.
+    """
+    effective_ms = max(int(busy_timeout_ms), 5000)
+    for attempt in range(3):
         try:
             os.replace(src, dst)
             return
         except PermissionError:
-            if time.monotonic() >= deadline:
+            if attempt < 2:
+                time.sleep(0.01 * (attempt + 1))
+                continue
+            if os.name != "nt" or not os.path.exists(dst):
                 raise
-            time.sleep(delay)
-            delay = min(delay * 1.5, 0.05)
+            timeout_s = effective_ms / 1000.0
+            src_conn = sqlite3.connect(
+                _sqlite_ro_uri(src, immutable=False), uri=True, timeout=timeout_s
+            )
+            dst_conn = sqlite3.connect(dst, timeout=timeout_s)
+            try:
+                dst_conn.execute(f"PRAGMA busy_timeout = {effective_ms}")
+                src_conn.backup(dst_conn)
+                dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                dst_conn.execute("PRAGMA journal_mode = DELETE")
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            return
 
 
 class LocalSqliteAdapter:
@@ -451,7 +471,6 @@ class LocalSqliteAdapter:
         fd, tmp_db = tempfile.mkstemp(prefix=".recall-", suffix=".sqlite.tmp", dir=out_dir)
         os.close(fd)
         conn: Optional[sqlite3.Connection] = None
-        replaced = False
         hot_docs_count = 0
         hot_sections_count = 0
         cold_docs_count = 0
@@ -489,19 +508,16 @@ class LocalSqliteAdapter:
             conn = None
 
             _atomic_replace_with_retry(tmp_db, db_abs, busy_ms)
-            replaced = True
         finally:
             if conn is not None:
                 conn.close()
-            if not replaced:
-                for suffix in ("", "-wal", "-shm", "-journal"):
-                    cand = tmp_db + suffix
-                    if os.path.exists(cand):
-                        try:
-                            os.unlink(cand)
-                        except OSError:
-                            pass
-
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                cand = tmp_db + suffix
+                if os.path.exists(cand):
+                    try:
+                        os.unlink(cand)
+                    except OSError:
+                        pass
         return {
             "ok": True,
             "backend": self.backend_name,
