@@ -394,8 +394,10 @@ def test_compile_pack_cold_inheritance_unlabeled_hot_malformed_yaml_and_unset_ho
     outside = tmp_path / "outside.md"
     outside.write_text("---\nadmissibility: public\n---\nOutside.\n", encoding="utf-8")
     escape_link = hot_root / "reference" / "escape.md"
-    os.symlink(str(outside), str(escape_link))
-
+    try:
+        os.symlink(str(outside), str(escape_link))
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this host")
     cfg = EngineConfig(
         hot_root=str(hot_root),
         qmd=QmdConfig(collection_roots={"hot": str(hot_root), "cold": str(cold_root)}),

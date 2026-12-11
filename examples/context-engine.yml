@@ -42,6 +42,19 @@ qmd:
   rerank_floor: 0.30       # flags "weak" hot hits; does NOT gate cold
   cold_cap: 5              # max cold hits surfaced per recall
 
+# --- built-in standalone recall backend (Slice 3) --------------------------
+recall:
+  backend: qmd             # "qmd" (default) or "local_sqlite" (zero external CLIs)
+  # db_path: /path/to/memory/_organized/_provenance/recall.sqlite
+  # cold_roots: []         # optional explicit cold roots; defaults to held/superseded/near-dup
+  semantic_enabled: false  # true enables dense + lexical RRF fusion (requires [embeddings] extra)
+  busy_timeout_ms: 5000    # SQLite concurrent lock wait tolerance (ms)
+  hot_cap: 20
+  cold_cap: 5
+  rerank_floor: 0.30
+
+prefer_domain_boost: 1.15  # >= 1.0 score multiplier for ProjectConfig.prefer_domains
+
 # --- classification / routing ----------------------------------------------
 # Tier rules: ordered (path-substring, tier) pairs; first match wins. If omitted,
 # tiers are derived from hot_root/held_root automatically.

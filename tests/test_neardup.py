@@ -151,7 +151,12 @@ def test_neardup_run_skips_symlink_loser_and_escape_destination(tmp_path):
     ext_target = outside / "target.md"
     ext_target.write_text(common + " symlink target with lots of extra bytes\n", encoding="utf-8")
     sym_loser = root / "alpha (1).md"
-    os.symlink(str(ext_target), str(sym_loser))
+    import pytest
+
+    try:
+        os.symlink(str(ext_target), str(sym_loser))
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this host")
 
     plan_sym_dry = neardup.run(
         [str(root)], str(cold), str(tmp_path / "msym_dry.jsonl"), threshold=0.5, apply=False)

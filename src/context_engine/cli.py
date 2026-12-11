@@ -27,6 +27,7 @@ from typing import Optional
 from . import __version__
 from .config import ConfigError, load_or_find, load_project_config, require_configured
 from .models import EngineConfig, PackRequest, validate_admissibility
+from .utils.locks import CorpusLockError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -54,7 +55,7 @@ def _emit(obj, as_json: bool) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_doctor(args) -> int:
-    from .adapters import qmd as qmd_adapter
+    from .adapters.base import get_recall_adapter
 
     cfg = load_or_find(args.config)
     report: dict = {
@@ -75,7 +76,12 @@ def cmd_doctor(args) -> int:
     report["missing_paths"] = cfg.missing_paths()
 
     # Recall backend
-    probe = qmd_adapter.probe(qmd=cfg.qmd)
+    adapter = get_recall_adapter(cfg)
+    probe = adapter.probe()
+    report["recall_backend"] = adapter.backend_name
+    report["recall_available"] = probe["available"]
+    report["recall_detail"] = probe["detail"]
+    # Preserve legacy qmd_* keys for existing callers
     report["qmd_available"] = probe["available"]
     report["qmd_detail"] = probe["detail"]
 
@@ -91,7 +97,7 @@ def cmd_doctor(args) -> int:
         print(f"  corpus configured : {report['configured']}"
               + ("" if report["configured"]
                  else f" (missing: {', '.join(report['missing_paths'])})"))
-        print(f"  qmd backend       : "
+        print(f"  recall backend    : {adapter.backend_name} — "
               f"{'available' if probe['available'] else 'NOT available'}"
               f" — {probe['detail']}")
         print()
@@ -100,10 +106,9 @@ def cmd_doctor(args) -> int:
             print("  note: read-only commands work; mutating commands need a "
                   "configured corpus (--config).")
         if not probe["available"]:
-            print("  note: install/point at qmd to enable live recall; packs and "
-                  "tests work without it.")
+            print("  note: run `context-engine reindex --apply` (for local_sqlite) "
+                  "or point at qmd to enable live recall; packs and tests work without it.")
     return 0 if ok else 1
-
 
 def cmd_observe(args) -> int:
     from .core import cadence
@@ -194,7 +199,7 @@ def cmd_cadence(args) -> int:
 
 
 def cmd_pack(args) -> int:
-    from .adapters import qmd as qmd_adapter
+    from .adapters.base import get_recall_adapter
     from .packs.compiler import compile_pack_data
     from .packs.templates import ROLES
 
@@ -204,12 +209,14 @@ def cmd_pack(args) -> int:
               file=sys.stderr)
         return 2
 
+    cli_prefer = getattr(args, "prefer_domains", None)
     if args.project_config:
         pcfg = load_project_config(args.project_config)
         request = pcfg.to_pack_request(
             project=args.project, role=args.role, task=args.task,
             objective=args.objective or None, max_hot=args.max_hot,
-            max_cold=args.max_cold, max_admissibility=args.max_admissibility)
+            max_cold=args.max_cold, max_admissibility=args.max_admissibility,
+            prefer_domains=cli_prefer if cli_prefer else None)
     else:
         max_adm = validate_admissibility(
             args.max_admissibility if args.max_admissibility is not None else "internal"
@@ -219,7 +226,8 @@ def cmd_pack(args) -> int:
             objective=args.objective or "",
             max_hot=args.max_hot if args.max_hot is not None else 8,
             max_cold=args.max_cold if args.max_cold is not None else 3,
-            max_admissibility=max_adm)
+            max_admissibility=max_adm,
+            prefer_domains=list(cli_prefer or []))
     if not request.project:
         print("error: --project is required unless --project-config provides project",
               file=sys.stderr)
@@ -227,13 +235,14 @@ def cmd_pack(args) -> int:
 
     # If the recall backend is unavailable, compile from empty recall so packs
     # still render (against synthetic fixtures / offline) with a stated risk.
-    probe = qmd_adapter.probe(qmd=cfg.qmd)
+    adapter = get_recall_adapter(cfg)
+    probe = adapter.probe()
     if probe["available"]:
         payload = compile_pack_data(request, config=cfg)
     else:
         request.risks.append(
-            "Recall backend unavailable at compile time; hot/cold sections are "
-            "empty. Re-run with a configured qmd backend for live retrieval.")
+            f"Recall backend ({adapter.backend_name}) unavailable at compile time; "
+            "hot/cold sections are empty. Re-run after indexing or configuring a recall backend.")
         payload = compile_pack_data(
             request, config=cfg,
             recall_results={"hot": [], "cold": [], "tiers": [], "weak_hot": True})
@@ -253,6 +262,23 @@ def cmd_pack(args) -> int:
             sys.stdout.write(markdown)
     return 0
 
+
+def cmd_reindex(args) -> int:
+    from .adapters.base import get_recall_adapter
+
+    cfg = load_or_find(args.config)
+    if cfg.recall.backend == "local_sqlite":
+        _need(cfg, "hot_root")
+    adapter = get_recall_adapter(cfg)
+    res = adapter.reindex(apply=bool(args.apply))
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    if args.json:
+        _emit({"mode": mode, **res}, True)
+    else:
+        print(f"reindex {mode} ({adapter.backend_name}): {res}")
+    if args.apply and isinstance(res, dict) and res.get("error"):
+        return 1
+    return 0
 
 def cmd_audit(args) -> int:
     from .audit import hot_surface
@@ -339,8 +365,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--max-cold", type=int, default=None, dest="max_cold")
     p_pack.add_argument("--max-admissibility", default=None,
                         help="public | internal | private | proprietary")
+    p_pack.add_argument("--prefer-domain", action="append", dest="prefer_domains",
+                        default=None, help="boost hot hits in this domain (repeatable)")
     p_pack.add_argument("--out", help="write the pack to FILE (default: stdout)")
     p_pack.set_defaults(func=cmd_pack)
+
+    p_reindex = sub.add_parser("reindex", parents=[parent],
+                               help="plan or rebuild the configured recall index")
+    p_reindex.add_argument("--apply", action="store_true",
+                           help="rebuild the recall index (default: dry-run)")
+    p_reindex.set_defaults(func=cmd_reindex)
 
     p_audit = sub.add_parser("audit", parents=[parent],
                              help="read-only governance audit")
@@ -364,12 +398,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    except CorpusLockError as exc:
+        print(f"lock error: {exc}", file=sys.stderr)
+        return 1
     except ValueError as exc:
         # e.g. a misconfigured index_db pointing at a non-sqlite file, or a bad
         # path_style — a user/config error, not a crash. Present it cleanly.
         print(f"error: {exc}", file=sys.stderr)
         return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

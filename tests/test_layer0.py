@@ -1,6 +1,8 @@
 import json
 import os
 
+import pytest
+
 from context_engine.core import layer0, provenance
 from context_engine.utils import hashing
 
@@ -214,7 +216,10 @@ def test_layer0_row_8_out_of_root_non_symlink_source_and_dest_escape(tmp_path):
     (live / "doc.md").write_text("v2\n", encoding="utf-8")
     (live / "doc (1).md").write_text("v1\n", encoding="utf-8")
     sup.mkdir(parents=True, exist_ok=True)
-    os.symlink(str(outside_target), str(sup / "live"))
+    try:
+        os.symlink(str(outside_target), str(sup / "live"))
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this host")
     mp_b = str(tmp_path / "m_b.jsonl")
     plan_b = layer0.run(
         org_root=str(org), live_roots=[str(live)], held_root=str(held),
@@ -225,7 +230,6 @@ def test_layer0_row_8_out_of_root_non_symlink_source_and_dest_escape(tmp_path):
     assert list(outside_target.iterdir()) == []
     assert _read_manifest(mp_b) == []
     assert {"src": str(live / "doc (1).md"), "reason": "escape"} in plan_b["skipped"]
-
 
 def test_layer0_row_9_symlinks_and_symlinked_ancestors_skipped(tmp_path):
     # REQ-GOV-06 Row 9 & REQ-SEC-02D
@@ -246,13 +250,15 @@ def test_layer0_row_9_symlinks_and_symlinked_ancestors_skipped(tmp_path):
     # Lineage symlink
     (live / "sym.md").write_text("BASE\n", encoding="utf-8")
     sym_lin = live / "sym (1).md"
-    os.symlink(str(secret), str(sym_lin))
+    try:
+        os.symlink(str(secret), str(sym_lin))
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this host")
 
     # Identical duplicate symlink
     (live / "symdup.md").write_text("SHARED DUP\n", encoding="utf-8")
     sym_dup = live / "symdup (1).md"
     os.symlink(str(other), str(sym_dup))
-
     mp = str(tmp_path / "m.jsonl")
     plan = layer0.run(
         org_root=str(org), live_roots=[str(live)], held_root=str(held),

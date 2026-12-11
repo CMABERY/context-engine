@@ -341,16 +341,20 @@ def test_hot_root_guard_rejects_hot_candidate_inside_hot_root_zero_writes(tmp_pa
 
     # 3. Symlink pointing inside hot_root -> IngestError, zero writes
     sym_cand = tmp_path / "sneaky_link"
-    os.symlink(str(hot_root / "reference"), str(sym_cand))
-    prov_sym = ingest_mod.IngestProvenance(
-        cold_root=str(cold_root),
-        manifest_path=str(mp),
-        hot_candidate_root=str(sym_cand),
-        hot_root=str(hot_root),
-    )
-    with pytest.raises(ingest_mod.IngestError, match="hot_root"):
-        ingest_mod.ingest([_record()], provenance=prov_sym)
-    assert not cold_root.exists()
+    try:
+        os.symlink(str(hot_root / "reference"), str(sym_cand))
+    except OSError:
+        sym_cand = None
+    if sym_cand is not None:
+        prov_sym = ingest_mod.IngestProvenance(
+            cold_root=str(cold_root),
+            manifest_path=str(mp),
+            hot_candidate_root=str(sym_cand),
+            hot_root=str(hot_root),
+        )
+        with pytest.raises(ingest_mod.IngestError, match="hot_root"):
+            ingest_mod.ingest([_record()], provenance=prov_sym)
+        assert not cold_root.exists()
 
     # 4. Sibling staging directory outside hot_root succeeds even when hot_root is set
     staging = tmp_path / "_hot_candidates"

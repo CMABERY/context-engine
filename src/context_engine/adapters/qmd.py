@@ -18,8 +18,10 @@ qmd to be installed.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
 from typing import Any, Callable, Optional
 
@@ -244,11 +246,48 @@ def make_runner(qmd: QmdConfig) -> Runner:
         else:
             argv = [qmd.bin, *args]
             run_cwd = qmd.cwd
+        popen_kwargs: dict[str, Any] = {}
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=run_cwd,
+            **popen_kwargs,
+        )
         try:
-            proc = subprocess.run(
-                argv, capture_output=True, text=True, cwd=run_cwd, timeout=timeout,
-            )
+            stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            if os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             out_s = (
                 exc.stdout.decode("utf-8", errors="replace")
                 if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -265,8 +304,8 @@ def make_runner(qmd: QmdConfig) -> Runner:
                 timed_out=True,
                 timeout_seconds=timeout,
             ) from exc
-        stdout = proc.stdout or ""
-        stderr = proc.stderr or ""
+        stdout = stdout or ""
+        stderr = stderr or ""
         if proc.returncode != 0:
             detail = stderr.strip() or stdout.strip() or f"exit status {proc.returncode}"
             first_line = detail.splitlines()[0][:200]
