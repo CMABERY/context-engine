@@ -622,3 +622,174 @@ def test_req_pck_01a_pck_05_hot_markdown_artifact_with_yaml_datetime_citations(t
     # Must serialize cleanly to JSON (pack --json / MCP compile_pack)
     serialized = json.dumps(data)
     assert stale_ts in serialized
+
+
+def test_finding_datetime_canonical_unparseable_fetched_at_non_str_and_rollback(
+    tmp_path, monkeypatch
+):
+    # 1. Python UTC datetime normalizes to canonical '...Z' string
+    dt_orig = datetime(2026, 12, 1, 8, 30, 0, tzinfo=timezone.utc)
+    dt_fetch = datetime(2026, 12, 10, 9, 15, 0, tzinfo=timezone.utc)
+    norm = findings.validate_citation(
+        {
+            "title": "RFC",
+            "uri": "https://example.org/rfc",
+            "channel": "web",
+            "originated_at": dt_orig,
+            "fetched_at": dt_fetch,
+        }
+    )
+    assert norm["originated_at"] == "2026-12-01T08:30:00Z"
+    assert norm["fetched_at"] == "2026-12-10T09:15:00Z"
+
+    # 2. Unparseable fetched_at marks stale=True and preserves raw string (not None/'unknown')
+    st = findings.evaluate_citation_staleness(
+        [
+            {
+                "title": "Bad",
+                "uri": "https://example.org/bad",
+                "fetched_at": "2026-12-01T10:00-07:00",
+            }
+        ],
+        max_age_days=7,
+    )
+    assert st["stale"] is True
+    assert st["fetched_at"] == "2026-12-01T10:00-07:00"
+
+    # 3. Non-string text fields rejected cleanly
+    for bad_field in (
+        {"investigation_id": 123},
+        {"lede": ["not", "a", "string"]},
+        {"detail": {"nested": 1}},
+        {"tags": ["ok", 42]},
+    ):
+        payload = {
+            "investigation_id": "INV-1",
+            "lede": "Valid lede.",
+            "admissibility": "internal",
+            "citations": [_valid_external_citation()],
+            **bad_field,
+        }
+        with pytest.raises(findings.FindingError):
+            findings.Finding.from_dict(payload)
+
+    # 4. Failed manifests.append rolls back newly written finding file (no unlogged duplicate)
+    from context_engine.utils import manifests as manifests_mod
+
+    cfg = _make_cfg(tmp_path)
+    assert cfg.ingest_root and cfg.manifests_dir and cfg.hot_root
+    mp = str(Path(cfg.manifests_dir) / "fail.jsonl")
+    orig_append = manifests_mod.append
+
+    def boom(*_args, **_kwargs):
+        raise OSError("simulated ledger disk full")
+
+    monkeypatch.setattr(manifests_mod, "append", boom)
+    with pytest.raises(OSError, match="simulated ledger disk full"):
+        findings.ingest_finding(
+            {
+                "investigation_id": "INV-ROLLBACK",
+                "lede": "Rollback test.",
+                "admissibility": "internal",
+                "citations": [_valid_external_citation()],
+            },
+            cold_root=cfg.ingest_root,
+            manifest_path=mp,
+            hot_root=cfg.hot_root,
+        )
+    assert list(Path(cfg.ingest_root).glob("*.json")) == []
+    monkeypatch.setattr(manifests_mod, "append", orig_append)
+
+
+def test_supersede_moves_old_before_mutating_new_preserves_immutable_finding_and_md_citations(
+    tmp_path, monkeypatch
+):
+    from context_engine.core import supersede as sup_mod
+
+    cfg = _make_cfg(tmp_path)
+    assert cfg.ingest_root and cfg.superseded_root and cfg.manifests_dir and cfg.hot_root
+    mp = str(Path(cfg.manifests_dir) / "sup.jsonl")
+
+    f_old = findings.ingest_finding(
+        {
+            "investigation_id": "INV-IMM",
+            "finding_id": "FND-V1",
+            "lede": "First version.",
+            "admissibility": "internal",
+            "citations": [_valid_external_citation()],
+        },
+        cold_root=cfg.ingest_root,
+        manifest_path=mp,
+        hot_root=cfg.hot_root,
+    )
+    f_new_unlinked = findings.ingest_finding(
+        {
+            "investigation_id": "INV-IMM",
+            "finding_id": "FND-V2-UNLINKED",
+            "lede": "Unlinked replacement.",
+            "admissibility": "internal",
+            "citations": [_valid_external_citation(fetched_at="2026-12-09T00:00:00Z")],
+        },
+        cold_root=cfg.ingest_root,
+        manifest_path=mp,
+        hot_root=cfg.hot_root,
+    )
+    before_bytes = Path(f_new_unlinked.cold_path).read_bytes()
+
+    # If cold move fails, new_path MUST remain byte-identical (no partial mutation).
+    monkeypatch.setattr(
+        sup_mod,
+        "execute_safe_cold_move",
+        lambda *_a, **_kw: {"action": "skip", "reason": "collision"},
+    )
+    with pytest.raises(supersede.SupersedeError, match="collision"):
+        supersede.supersede_record(
+            f_old.cold_path,
+            f_new_unlinked.cold_path,
+            src_root=cfg.ingest_root,
+            cold_root=cfg.superseded_root,
+            manifest_path=mp,
+        )
+    assert Path(f_new_unlinked.cold_path).read_bytes() == before_bytes
+    monkeypatch.undo()
+
+    # Pre-linked immutable finding@1 (supersedes already set) is NOT rewritten on supersede.
+    f_new_imm = findings.ingest_finding(
+        {
+            "investigation_id": "INV-IMM",
+            "finding_id": "FND-V2-IMM",
+            "lede": "Pre-linked immutable replacement.",
+            "admissibility": "internal",
+            "supersedes": f_old.sha256,
+            "citations": [_valid_external_citation(fetched_at="2026-12-09T00:00:00Z")],
+        },
+        cold_root=cfg.ingest_root,
+        manifest_path=mp,
+        hot_root=cfg.hot_root,
+    )
+    imm_bytes_before = Path(f_new_imm.cold_path).read_bytes()
+    res = supersede.supersede_record(
+        f_old.cold_path,
+        f_new_imm.cold_path,
+        src_root=cfg.ingest_root,
+        cold_root=cfg.superseded_root,
+        manifest_path=mp,
+    )
+    assert res["new_sha256"] == f_new_imm.sha256
+    assert Path(f_new_imm.cold_path).read_bytes() == imm_bytes_before
+
+    # Markdown hit rendering surfaces finding_id, fetched_at, and external citation URI
+    LocalSqliteAdapter(cfg).reindex(apply=True)
+    md = compile_pack_data(
+        PackRequest(
+            project="Demo",
+            role="research",
+            task="pre-linked immutable replacement",
+            max_admissibility="internal",
+        ),
+        config=cfg,
+        now=datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc),
+    )["markdown"]
+    assert "FND-V2-IMM" in md
+    assert "https://httpwg.org/specs/rfc9110.html" in md
+    assert "2026-12-09T00:00:00Z" in md

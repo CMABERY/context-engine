@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 from ..models import validate_admissibility
 from ..utils import hashing, manifests
 from ..utils.paths import to_local
+from ..utils.sqlite_io import atomic_write_bytes
 from ._cold_move import has_any_symlink_ancestor, is_within_root
 
 FINDING_SCHEMA = "context-engine/finding@1"
@@ -86,17 +87,30 @@ class Finding:
         except ValueError as exc:
             raise FindingError(str(exc)) from exc
 
-        inv_id = str(data.get("investigation_id") or "").strip()
-        if not inv_id:
-            raise FindingError("finding is missing required non-empty 'investigation_id'")
+        inv_raw = data.get("investigation_id")
+        if not isinstance(inv_raw, str) or not inv_raw.strip():
+            raise FindingError("finding is missing required non-empty string 'investigation_id'")
+        inv_id = inv_raw.strip()
 
-        lede = str(data.get("lede") or "").strip()
-        if not lede:
-            raise FindingError("finding is missing required non-empty 'lede'")
+        lede_raw = data.get("lede")
+        if not isinstance(lede_raw, str) or not lede_raw.strip():
+            raise FindingError("finding is missing required non-empty string 'lede'")
+        lede = lede_raw.strip()
 
-        detail = str(data.get("detail") or "").strip()
-        title = str(data.get("title") or "").strip()
-        finding_id = str(data.get("finding_id") or "").strip()
+        detail_raw = data.get("detail")
+        if detail_raw is not None and not isinstance(detail_raw, str):
+            raise FindingError("finding 'detail' must be a string")
+        detail = (detail_raw or "").strip()
+
+        title_raw = data.get("title")
+        if title_raw is not None and not isinstance(title_raw, str):
+            raise FindingError("finding 'title' must be a string")
+        title = (title_raw or "").strip()
+
+        fid_raw = data.get("finding_id")
+        if fid_raw is not None and not isinstance(fid_raw, str):
+            raise FindingError("finding 'finding_id' must be a string")
+        finding_id = (fid_raw or "").strip()
 
         raw_citations = data.get("citations")
         validated = validate_citations(raw_citations)
@@ -104,15 +118,20 @@ class Finding:
         raw_sup = data.get("supersedes")
         supersedes: Optional[str] = None
         if raw_sup is not None:
-            sup_s = str(raw_sup).strip()
+            if not isinstance(raw_sup, str):
+                raise FindingError("finding 'supersedes' must be a string")
+            sup_s = raw_sup.strip()
             if sup_s:
                 supersedes = sup_s.upper() if _SHA256_RE.match(sup_s) else sup_s
 
-        raw_tags = data.get("tags") or []
-        if not isinstance(raw_tags, (list, tuple)):
+        raw_tags = data.get("tags")
+        if raw_tags is None:
+            raw_tags = []
+        if not isinstance(raw_tags, (list, tuple)) or any(
+            not isinstance(t, str) for t in raw_tags
+        ):
             raise FindingError("finding 'tags' must be a list of strings")
-        tags = tuple(str(t).strip() for t in raw_tags if str(t).strip())
-
+        tags = tuple(t.strip() for t in raw_tags if t.strip())
         return cls(
             investigation_id=inv_id,
             lede=lede,
@@ -262,13 +281,18 @@ def _validate_external_fields(raw: dict[str, Any], out: dict[str, Any]) -> None:
     out["channel"] = channel.strip()
 
     orig_raw = raw.get("originated_at")
-    parse_utc_timestamp(orig_raw, field_name="originated_at")
-    out["originated_at"] = str(orig_raw).strip()
+    orig_dt = parse_utc_timestamp(orig_raw, field_name="originated_at")
+    out["originated_at"] = (
+        _format_utc_datetime(orig_dt) if isinstance(orig_raw, datetime) else str(orig_raw).strip()
+    )
 
     fetched_raw = raw.get("fetched_at")
-    parse_utc_timestamp(fetched_raw, field_name="fetched_at")
-    out["fetched_at"] = str(fetched_raw).strip()
-
+    fetched_dt = parse_utc_timestamp(fetched_raw, field_name="fetched_at")
+    out["fetched_at"] = (
+        _format_utc_datetime(fetched_dt)
+        if isinstance(fetched_raw, datetime)
+        else str(fetched_raw).strip()
+    )
 
 def validate_citations(raw_list: Any) -> list[dict[str, Any]]:
     """Validate a non-empty list of Citations (REQ-PRV-01)."""
@@ -358,6 +382,7 @@ def evaluate_citation_staleness(
     stale_list: list[dict[str, Any]] = []
     oldest_any: Optional[tuple[datetime, str]] = None
     oldest_stale: Optional[tuple[datetime, str]] = None
+    unparseable_stale: Optional[str] = None
 
     for item in citations:
         if not isinstance(item, dict):
@@ -373,8 +398,12 @@ def evaluate_citation_staleness(
             try:
                 fetched_dt = parse_utc_timestamp(fetched_raw, field_name="fetched_at")
             except FindingError:
+                raw_s = fetched_raw.strip() if isinstance(fetched_raw, str) else str(fetched_raw)
+                entry["fetched_at"] = raw_s
                 entry["stale"] = True
                 stale_list.append(entry)
+                if unparseable_stale is None:
+                    unparseable_stale = raw_s
                 enriched.append(entry)
                 continue
             fetched_str = (
@@ -399,7 +428,11 @@ def evaluate_citation_staleness(
     chosen_fetched = (
         oldest_stale[1]
         if oldest_stale is not None
-        else (oldest_any[1] if oldest_any is not None else None)
+        else (
+            unparseable_stale
+            if unparseable_stale is not None
+            else (oldest_any[1] if oldest_any is not None else None)
+        )
     )
     return {
         "stale": bool(stale_list),
@@ -540,30 +573,34 @@ def ingest_finding(
         # Re-check containment after ensuring directory exists
         if not is_within_root(cold_path, cold_dir, resolve=True):
             raise FindingError(f"resolved finding path escapes cold_root: {cold_path!r}")
-        with open(cold_path, "wb") as fh:
-            fh.write(body)
-
-        cited_shas = [str(s["sha256"]) for s in doc.get("sources", []) if s.get("sha256")]
-        reason_bits = [
-            f"advisory finding: id={finding_id}",
-            f"investigation={rec.investigation_id}",
-            f"admissibility={rec.admissibility}",
-        ]
-        if cited_shas:
-            reason_bits.append(f"cited_sha256={','.join(cited_shas)}")
-        manifests.append(
-            manifest_path,
-            op="ingest_finding",
-            src_abs=None,
-            dst_abs=cold_path,
-            sha256=content_sha,
-            size_bytes=len(body),
-            reason="; ".join(reason_bits),
-            stage=STAGE,
-            reversible=True,
-            path_style=path_style,
-        )
-
+        atomic_write_bytes(cold_path, body)
+        try:
+            cited_shas = [str(s["sha256"]) for s in doc.get("sources", []) if s.get("sha256")]
+            reason_bits = [
+                f"advisory finding: id={finding_id}",
+                f"investigation={rec.investigation_id}",
+                f"admissibility={rec.admissibility}",
+            ]
+            if cited_shas:
+                reason_bits.append(f"cited_sha256={','.join(cited_shas)}")
+            manifests.append(
+                manifest_path,
+                op="ingest_finding",
+                src_abs=None,
+                dst_abs=cold_path,
+                sha256=content_sha,
+                size_bytes=len(body),
+                reason="; ".join(reason_bits),
+                stage=STAGE,
+                reversible=True,
+                path_style=path_style,
+            )
+        except BaseException:
+            try:
+                os.unlink(cold_path)
+            except OSError:
+                pass
+            raise
     return FindingReceipt(
         finding_id=finding_id,
         investigation_id=rec.investigation_id,

@@ -523,3 +523,120 @@ def test_mcp_ingest_finding_traversal_investigation_id_stays_confined(tmp_path):
     assert res["isError"] is False
     cold_path = res["structuredContent"]["cold_path"]
     assert os.path.commonpath([ingest_real, os.path.realpath(cold_path)]) == ingest_real
+
+
+def test_mcp_resilience_runtime_error_invalid_params_iserror_and_utf8_stdio(
+    tmp_path, monkeypatch
+):
+    import subprocess
+    import sys
+
+    from context_engine import config
+    from context_engine.adapters.local_sqlite import LocalSqliteAdapter
+
+    # 1. Missing fastembed RuntimeError must NOT kill serve_stdio; server stays alive.
+    cfg, _ = _build_corpus(tmp_path, with_ingest_root=False)
+    cfg.recall.semantic_enabled = True
+    monkeypatch.setitem(sys.modules, "fastembed", None)
+
+    responses = _rpc_roundtrip(
+        cfg,
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": []},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "recall", "arguments": []},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "containment"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "compile_pack",
+                    "arguments": {
+                        "project": "Demo",
+                        "role": "execution",
+                        "task": "containment",
+                        "max_hot": -1,
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "compile_pack",
+                    "arguments": {
+                        "project": "Demo",
+                        "role": "execution",
+                        "task": "containment",
+                        "max_hot": True,
+                    },
+                },
+            },
+            {"jsonrpc": "2.0", "id": 6, "method": "ping", "params": {}},
+        ],
+    )
+    by_id = {r["id"]: r for r in responses}
+    assert by_id[1]["error"]["code"] == -32602
+    assert by_id[2]["error"]["code"] == -32602
+    assert by_id[3]["result"]["isError"] is True
+    assert "embeddings" in by_id[3]["result"]["structuredContent"]["error"]
+    assert by_id[4]["result"]["isError"] is True
+    assert by_id[5]["result"]["isError"] is True
+    assert by_id[6]["result"] == {}
+
+    # 2. Failed recall (index missing) sets MCP isError=True while preserving payload
+    cfg_missing, _ = _build_corpus(tmp_path / "missing_idx", with_ingest_root=False)
+    os.unlink(LocalSqliteAdapter(cfg_missing).db_path)
+    r_miss = _rpc_roundtrip(
+        cfg_missing,
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "recall", "arguments": {"query": "containment"}},
+            }
+        ],
+    )[0]
+    assert r_miss["result"]["isError"] is True
+    assert r_miss["result"]["structuredContent"]["ok"] is False
+
+    # 3. Live CLI subprocess preserves non-ASCII UTF-8 over stdio on Linux & Windows
+    cfg_path = tmp_path / "utf8_mcp.yml"
+    cfg_missing.recall.semantic_enabled = False
+    cfg_path.write_text(config.dump_config(cfg_missing), encoding="utf-8")
+    req_bytes = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "resolve_provenance",
+                    "arguments": {"sha256": "Φ—utf8"},
+                },
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "context_engine.cli", "mcp", "--config", str(cfg_path)],
+        input=req_bytes,
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0
+    parsed = json.loads(proc.stdout.decode("utf-8").strip())
+    assert parsed["result"]["structuredContent"]["sha256"] == "Φ—UTF8"

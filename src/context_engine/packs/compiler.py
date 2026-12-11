@@ -45,9 +45,28 @@ def _fmt_hits(hits: list[dict]) -> list[str]:
         sha = h.get("sha256")
         score_s = f" — score {score:.3f}" if isinstance(score, (int, float)) else ""
         sha_s = f" — sha256 `{str(sha)}`" if sha else ""
-        lines.append(f"- `{path}`{score_s}{sha_s}")
+        extras: list[str] = []
+        fid = h.get("finding_id")
+        if isinstance(fid, str) and fid.strip():
+            extras.append(f"id `{fid.strip()}`")
+        fetched_at = h.get("fetched_at")
+        if h.get("stale"):
+            extras.append(f"STALE (fetched_at `{fetched_at or 'unknown'}`)")
+        elif isinstance(fetched_at, str) and fetched_at.strip():
+            extras.append(f"fetched_at `{fetched_at.strip()}`")
+        raw_cits = h.get("citations")
+        if isinstance(raw_cits, list):
+            uris: list[str] = []
+            for c in raw_cits:
+                if isinstance(c, dict):
+                    u = c.get("uri")
+                    if isinstance(u, str) and u.strip() and u.strip() not in uris:
+                        uris.append(u.strip())
+            if uris:
+                extras.append("citations: " + ", ".join(uris))
+        extra_s = (" — " + " — ".join(extras)) if extras else ""
+        lines.append(f"- `{path}`{score_s}{sha_s}{extra_s}")
     return lines
-
 
 def _section(title: str, body_lines: list[str]) -> str:
     body = "\n".join(body_lines) if body_lines else "_(none)_"

@@ -20,11 +20,13 @@ Implements:
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from typing import Any, Optional, TextIO
 
 from . import __version__
 from .adapters.base import get_recall_adapter
+from .adapters.qmd import QmdError
 from .audit import hot_surface
 from .config import ConfigError, resolve_manifest_path
 from .core import feedback as feedback_mod
@@ -235,9 +237,8 @@ class McpServer:
 
         req_id = req.get("id")
         method = req.get("method")
-        params = req.get("params") or {}
-
-        # Notifications have no 'id' and must not receive a response.
+        raw_params = req.get("params")
+        params: Any = {} if raw_params is None else raw_params
         is_notification = "id" not in req
 
         if not isinstance(method, str) or not method:
@@ -273,7 +274,8 @@ class McpServer:
             if not isinstance(params, dict):
                 return _jsonrpc_error(req_id, -32602, "Invalid params: expected object")
             tool_name = params.get("name")
-            arguments = params.get("arguments") or {}
+            raw_args = params.get("arguments")
+            arguments: Any = {} if raw_args is None else raw_args
             if not isinstance(tool_name, str) or not isinstance(arguments, dict):
                 return _jsonrpc_error(
                     req_id, -32602, "Invalid params: name (str) and arguments (object) required"
@@ -314,8 +316,12 @@ class McpServer:
             ConfigError,
             findings_mod.FindingError,
             feedback_mod.FeedbackError,
+            QmdError,
             ValueError,
+            TypeError,
+            RuntimeError,
             OSError,
+            sqlite3.Error,
         ) as exc:
             return _jsonrpc_result(
                 req_id,
@@ -326,6 +332,7 @@ class McpServer:
                 },
             )
 
+        is_error = tool_name == "recall" and not bool(payload.get("ok", True))
         return _jsonrpc_result(
             req_id,
             {
@@ -336,10 +343,9 @@ class McpServer:
                     }
                 ],
                 "structuredContent": payload,
-                "isError": False,
+                "isError": is_error,
             },
         )
-
     # ------------------------------------------------------------------ #
     # Read-only tools (REQ-IF-04)
     # ------------------------------------------------------------------ #
@@ -354,13 +360,15 @@ class McpServer:
         raw_pref = args.get("prefer_domains") or []
         if not isinstance(raw_pref, list):
             raise ValueError("prefer_domains must be a list of strings")
+        max_hot = _parse_nonneg_int(args, "max_hot", 8)
+        max_cold = _parse_nonneg_int(args, "max_cold", 3)
         req = PackRequest(
             project=project,
             role=role,
             task=task,
             objective=str(args.get("objective") or ""),
-            max_hot=int(args["max_hot"]) if args.get("max_hot") is not None else 8,
-            max_cold=int(args["max_cold"]) if args.get("max_cold") is not None else 3,
+            max_hot=max_hot,
+            max_cold=max_cold,
             max_admissibility=max_adm,
             prefer_domains=[str(d) for d in raw_pref],
         )
@@ -481,6 +489,15 @@ class McpServer:
         return receipt.to_dict()
 
 
+def _parse_nonneg_int(args: dict[str, Any], key: str, default: int) -> int:
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"{key} must be a non-negative integer, got {raw!r}")
+    return raw
+
+
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
@@ -510,18 +527,36 @@ def serve_stdio(
         recall_runner=recall_runner,
     )
 
-    for raw_line in in_stream:
+    while True:
+        try:
+            raw_line = in_stream.readline()
+        except UnicodeDecodeError as exc:
+            resp: Optional[dict[str, Any]] = _jsonrpc_error(
+                None, -32700, f"Parse error (invalid UTF-8): {exc}"
+            )
+            out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            out_stream.flush()
+            continue
+        if not raw_line:
+            break
         line = raw_line.strip()
         if not line:
             continue
         try:
             req = json.loads(line)
         except json.JSONDecodeError as exc:
-            resp: Optional[dict[str, Any]] = _jsonrpc_error(
-                None, -32700, f"Parse error: {exc}"
-            )
+            resp = _jsonrpc_error(None, -32700, f"Parse error: {exc}")
         else:
-            resp = server.handle_request(req)
+            try:
+                resp = server.handle_request(req)
+            except Exception as exc:  # pragma: no cover - defensive server boundary
+                req_id = req.get("id") if isinstance(req, dict) else None
+                is_notif = isinstance(req, dict) and "id" not in req
+                resp = (
+                    None
+                    if is_notif
+                    else _jsonrpc_error(req_id, -32603, f"Internal error: {exc}")
+                )
         if resp is not None:
             out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
             out_stream.flush()

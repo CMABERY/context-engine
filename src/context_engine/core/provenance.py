@@ -17,31 +17,12 @@ import json
 import os
 import sqlite3
 import tempfile
-from urllib.parse import quote
 
 from ..utils.hashing import sha256_file
 from ..utils.paths import to_local, to_posix_mount
-
-_SQLITE_MAGIC = b"SQLite format 3\x00"
-
-
-def _open_readonly(db_path: str) -> sqlite3.Connection:
-    abs_p = os.path.abspath(db_path).replace("\\", "/")
-    if not abs_p.startswith("/"):
-        abs_p = "/" + abs_p
-    uri = f"file:{quote(abs_p, safe='/:')}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA query_only = ON")
-    return conn
-
-
-def _is_sqlite(path: str) -> bool:
-    try:
-        with open(path, "rb") as fh:
-            return fh.read(16) == _SQLITE_MAGIC
-    except OSError:
-        return False
+from ..utils.sqlite_io import atomic_replace_sqlite as _atomic_replace_sqlite
+from ..utils.sqlite_io import is_sqlite as _is_sqlite
+from ..utils.sqlite_io import open_readonly as _open_readonly
 
 
 def tier_for(path: str, tier_rules: list[tuple[str, str]] | None) -> str:
@@ -86,9 +67,10 @@ def build(manifests_dir: str, out_db: str,
     fd, tmp_db = tempfile.mkstemp(prefix=".index-", suffix=".sqlite.tmp", dir=out_dir)
     os.close(fd)
     conn: sqlite3.Connection | None = None
-    replaced = False
     try:
-        conn = sqlite3.connect(tmp_db)
+        conn = sqlite3.connect(tmp_db, timeout=5.0)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute(
             "CREATE TABLE files (sha256 TEXT, path TEXT, current INTEGER, "
             "tier TEXT, op TEXT)"
@@ -132,17 +114,18 @@ def build(manifests_dir: str, out_db: str,
         conn.commit()
         conn.close()
         conn = None
-        # Atomically move the freshly-built index into place (replaces any existing).
-        os.replace(tmp_db, out_db_abs)
-        replaced = True
+        # Atomically replace any existing index (Windows-safe under concurrent readers).
+        _atomic_replace_sqlite(tmp_db, out_db_abs, busy_timeout_ms=5000)
     finally:
         if conn is not None:
             conn.close()
-        if not replaced and os.path.exists(tmp_db):
-            try:
-                os.unlink(tmp_db)
-            except OSError:
-                pass
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            cand = tmp_db + suffix
+            if os.path.exists(cand):
+                try:
+                    os.unlink(cand)
+                except OSError:
+                    pass
 
 def resolve(db: str, sha256: str) -> dict:
     """Return ``{sha256, paths, path, current, tier}`` (case-insensitive lookup).

@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 from ..utils import hashing, manifests
 from ..utils.paths import to_local
+from ..utils.sqlite_io import atomic_write_bytes
 from ._cold_move import has_any_symlink_ancestor, is_within_root
 
 FEEDBACK_SCHEMA = "context-engine/feedback@1"
@@ -147,22 +148,26 @@ def record_feedback(
     if not is_within_root(cold_path, cold_dir, resolve=True):
         raise FeedbackError(f"resolved feedback path escapes cold_root: {cold_path!r}")
 
-    with open(cold_path, "wb") as fh:
-        fh.write(body)
-
-    manifests.append(
-        manifest_path,
-        op="record_feedback",
-        src_abs=None,
-        dst_abs=cold_path,
-        sha256=content_sha,
-        size_bytes=len(body),
-        reason=f"advisory feedback: rating={rating_s}; target={target_s}",
-        stage=STAGE,
-        reversible=True,
-        path_style=path_style,
-    )
-
+    atomic_write_bytes(cold_path, body)
+    try:
+        manifests.append(
+            manifest_path,
+            op="record_feedback",
+            src_abs=None,
+            dst_abs=cold_path,
+            sha256=content_sha,
+            size_bytes=len(body),
+            reason=f"advisory feedback: rating={rating_s}; target={target_s}",
+            stage=STAGE,
+            reversible=True,
+            path_style=path_style,
+        )
+    except BaseException:
+        try:
+            os.unlink(cold_path)
+        except OSError:
+            pass
+        raise
     return FeedbackReceipt(
         feedback_id=feedback_id,
         target=target_s,
