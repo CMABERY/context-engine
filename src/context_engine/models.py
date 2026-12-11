@@ -82,6 +82,8 @@ DEFAULT_AGGRESSIVE_ARCHETYPES: list[str] = ["EXPLORATORY_CHAT"]
 # assistant export conventions, not corpus-specific.
 DEFAULT_EXPORT_PREFIXES: list[str] = ["claude-", "chatgpt-"]
 DEFAULT_NEAR_DUP_THRESHOLD: float = 0.90
+DEFAULT_PREFER_DOMAIN_BOOST: float = 1.15
+RECALL_BACKENDS: tuple[str, ...] = ("qmd", "local_sqlite")
 
 # Basename stems whose identity lives in the parent dir — never near-dup clustered.
 DEFAULT_GENERIC_STEMS: list[str] = [
@@ -210,6 +212,53 @@ class QmdConfig:
                 )
         return cls(**kwargs)
 
+
+@dataclass
+class RecallConfig:
+    """Recall backend selector and local SQLite FTS5 / hybrid settings."""
+
+    backend: str = "qmd"
+    db_path: Optional[str] = None
+    cold_roots: list[str] = field(default_factory=list)
+    semantic_enabled: bool = False
+    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    busy_timeout_ms: int = 5000
+    hot_cap: int = 20
+    cold_cap: int = 5
+    rerank_floor: float = 0.30
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "RecallConfig":
+        if data is not None and not isinstance(data, dict):
+            raise ValueError(f"recall config must be a mapping, got {type(data).__name__}")
+        data = dict(data or {})
+        known = {f.name for f in fields(cls)}
+        kwargs = {k: v for k, v in data.items() if k in known}
+        if "backend" in kwargs:
+            backend = str(kwargs["backend"]).strip().lower()
+            if backend not in RECALL_BACKENDS:
+                raise ValueError(
+                    f"recall.backend must be one of {', '.join(RECALL_BACKENDS)}; "
+                    f"got {kwargs['backend']!r}"
+                )
+            kwargs["backend"] = backend
+        if "cold_roots" in kwargs:
+            raw_cold = kwargs["cold_roots"]
+            if raw_cold is None:
+                kwargs["cold_roots"] = []
+            elif isinstance(raw_cold, list):
+                kwargs["cold_roots"] = [str(p) for p in raw_cold if p]
+            else:
+                raise ValueError("recall.cold_roots must be a list of directory paths")
+        if "busy_timeout_ms" in kwargs:
+            raw_bt = kwargs["busy_timeout_ms"]
+            if isinstance(raw_bt, bool) or not isinstance(raw_bt, (int, float)) or int(raw_bt) < 1:
+                raise ValueError(
+                    f"recall.busy_timeout_ms must be a positive integer, got {raw_bt!r}"
+                )
+            kwargs["busy_timeout_ms"] = int(raw_bt)
+        return cls(**kwargs)
+
 # ---------------------------------------------------------------------------
 # Engine config
 # ---------------------------------------------------------------------------
@@ -240,7 +289,7 @@ class EngineConfig:
 
     # --- recall backend ---
     qmd: QmdConfig = field(default_factory=QmdConfig)
-
+    recall: RecallConfig = field(default_factory=RecallConfig)
     # --- policy knobs (generic, safe defaults) ---
     path_style: str = "native"
     exclude_globs: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_GLOBS))
@@ -276,6 +325,8 @@ class EngineConfig:
         default_factory=lambda: ["low", "medium", "high"])
     # Advisory size ceiling (bytes) for the hot-surface audit.
     oversize_bytes: int = 51_200
+    # Preferred-domain hot-hit score multiplier (>= 1.0; REQ-RET-05 / TBR-6).
+    prefer_domain_boost: float = DEFAULT_PREFER_DOMAIN_BOOST
 
     # ------------------------------------------------------------------ #
     @classmethod
@@ -289,7 +340,8 @@ class EngineConfig:
         """
         data = dict(data or {})
         qmd = QmdConfig.from_dict(data.pop("qmd", None))
-        known = {f.name for f in fields(cls)} - {"qmd"}
+        recall = RecallConfig.from_dict(data.pop("recall", None))
+        known = {f.name for f in fields(cls)} - {"qmd", "recall"}
         unknown = sorted(k for k in data if k not in known)
         if unknown:
             msg = f"unrecognized EngineConfig key(s): {', '.join(unknown)}"
@@ -297,17 +349,28 @@ class EngineConfig:
                 raise ConfigError(msg)
             warnings.warn(msg, ConfigWarning, stacklevel=2)
         kwargs = {k: v for k, v in data.items() if k in known}
-        return cls(qmd=qmd, **kwargs)
+        if "prefer_domain_boost" in kwargs:
+            raw_boost = kwargs["prefer_domain_boost"]
+            if (
+                isinstance(raw_boost, bool)
+                or not isinstance(raw_boost, (int, float))
+                or float(raw_boost) < 1.0
+            ):
+                raise ValueError(
+                    f"prefer_domain_boost must be >= 1.0, got {raw_boost!r}"
+                )
+            kwargs["prefer_domain_boost"] = float(raw_boost)
+        return cls(qmd=qmd, recall=recall, **kwargs)
+
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for f in fields(self):
             val = getattr(self, f.name)
-            if f.name == "qmd":
-                out["qmd"] = {qf.name: getattr(val, qf.name) for qf in fields(val)}
+            if f.name in ("qmd", "recall"):
+                out[f.name] = {nf.name: getattr(val, nf.name) for nf in fields(val)}
             else:
                 out[f.name] = val
         return out
-
     def with_overrides(self, **kwargs: Any) -> "EngineConfig":
         return replace(self, **kwargs)
 
@@ -370,6 +433,8 @@ class PackRequest:
     exclusions: list[str] = field(default_factory=list)
     assumptions: list[str] = field(default_factory=list)
     risks: list[str] = field(default_factory=list)
+    # Optional preferred hot domains boosted via EngineConfig.prefer_domain_boost (REQ-RET-05).
+    prefer_domains: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -468,6 +533,7 @@ class ProjectConfig:
         self, *, role: str, task: str, project: str | None = None,
         objective: str | None = None, max_hot: int | None = None,
         max_cold: int | None = None, max_admissibility: str | None = None,
+        prefer_domains: list[str] | None = None,
     ) -> PackRequest:
         defaults = self.packs.for_role(role)
         resolved_project = project or self.project or self.profile
@@ -481,6 +547,9 @@ class ProjectConfig:
                 else "internal"
             )
         )
+        chosen_domains = (
+            list(prefer_domains) if prefer_domains is not None else list(self.prefer_domains)
+        )
         return PackRequest(
             project=resolved_project,
             role=role,
@@ -493,4 +562,5 @@ class ProjectConfig:
             max_admissibility=validate_admissibility(chosen_admissibility),
             exclusions=list(self.exclusions),
             assumptions=list(self.assumptions),
+            prefer_domains=chosen_domains,
         )

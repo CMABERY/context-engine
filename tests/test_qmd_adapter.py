@@ -177,8 +177,34 @@ def _write_exec_script(path, body: str) -> str:
     return str(path)
 
 
+def _write_py_cli(path, py_body: str) -> str:
+    """Write a cross-platform executable mock CLI (shebang on POSIX, .cmd wrapper on Windows)."""
+    import stat
+    import sys
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        py_file = path.with_suffix(".py")
+        py_file.write_text(py_body, encoding="utf-8")
+        cmd_file = path.with_suffix(".cmd")
+        cmd_file.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n',
+            encoding="utf-8",
+        )
+        return str(cmd_file)
+    path.write_text(f"#!{sys.executable}\n{py_body}", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
 def test_make_runner_login_shell_expands_tilde_end_to_end(tmp_path, monkeypatch):
-    # Live bash -lc check that ~ in both cwd and bin resolves against $HOME
+    # Live POSIX bash -lc check that ~ in both cwd and bin resolves against $HOME
+    import sys
+
+    import pytest
+
+    if sys.platform == "win32":
+        pytest.skip("login_shell=True uses POSIX bash -lc with POSIX $HOME")
     monkeypatch.setenv("HOME", str(tmp_path))
     work = tmp_path / "work dir"
     work.mkdir()
@@ -199,9 +225,14 @@ def test_make_runner_login_shell_expands_tilde_end_to_end(tmp_path, monkeypatch)
 def test_make_runner_probe_recall_reindex_fail_on_nonzero_exit(tmp_path):
     import pytest
 
-    script = _write_exec_script(
+    script = _write_py_cli(
         tmp_path / "fail_qmd",
-        "#!/usr/bin/env bash\necho 'qmd 9.9.9'\necho 'boom on stderr' >&2\nexit 1\n",
+        (
+            "import sys\n"
+            "print('qmd 9.9.9')\n"
+            "print('boom on stderr', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        ),
     )
     cfg = QmdConfig(bin=script, cwd=str(tmp_path))
 
@@ -233,13 +264,13 @@ def test_make_runner_probe_recall_reindex_fail_on_nonzero_exit(tmp_path):
 # --- REQ-RET-07A: strict stdout / stderr separation ------------------------
 
 def test_make_runner_separates_stdout_json_from_bracketed_stderr(tmp_path):
-    script = _write_exec_script(
+    script = _write_py_cli(
         tmp_path / "noisy_qmd",
         (
-            "#!/usr/bin/env bash\n"
-            "echo '[INFO] loading model [v2]' >&2\n"
-            "printf '[{\"file\": \"qmd://hot/a.md\", \"score\": 0.88}]\\n'\n"
-            "echo '[INFO] done [ok]' >&2\n"
+            "import sys\n"
+            "print('[INFO] loading model [v2]', file=sys.stderr)\n"
+            "print('[{\"file\": \"qmd://hot/a.md\", \"score\": 0.88}]')\n"
+            "print('[INFO] done [ok]', file=sys.stderr)\n"
         ),
     )
     cfg = QmdConfig(bin=script, cwd=str(tmp_path))
@@ -261,9 +292,9 @@ def test_default_timeout_is_60s_and_timeout_returns_structured_error(tmp_path):
 
     assert QmdConfig().timeout_seconds == 60.0
 
-    sleeper = _write_exec_script(
+    sleeper = _write_py_cli(
         tmp_path / "slow_qmd",
-        "#!/usr/bin/env bash\nsleep 5\n",
+        "import time\ntime.sleep(5)\n",
     )
     cfg = QmdConfig(bin=sleeper, cwd=str(tmp_path), timeout_seconds=0.2)
 

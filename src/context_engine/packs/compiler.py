@@ -87,8 +87,10 @@ def resolve_locator(
     for sep in ("?", "#"):
         if sep in clean:
             clean = clean[: clean.index(sep)]
-    if clean.startswith("qmd://"):
-        clean = clean[len("qmd://"):]
+    for scheme in ("qmd://", "local://"):
+        if clean.startswith(scheme):
+            clean = clean[len(scheme):]
+            break
     clean = clean.replace("\\", "/")
     if not clean or clean.startswith("/") or _DRIVE_PREFIX_RE.match(clean):
         return None
@@ -313,6 +315,75 @@ def _redacted_exclusion_note(tier: str, count: int) -> list[str]:
     return [f"{count} {tier} hit(s) excluded by admissibility or hydration policy."]
 
 
+def _hit_domain(
+    hit: dict[str, Any],
+    *,
+    hot_collection: Optional[str],
+    hot_root: Optional[str],
+) -> Optional[str]:
+    """Infer a Hot Tier hit's domain (first path segment under hot collection / hot_root)."""
+    explicit = hit.get("domain")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    path = str(hit.get("path", "")).replace("\\", "/")
+    scheme = path.find("://")
+    if scheme != -1:
+        path = path[scheme + 3:]
+    for sep in ("?", "#"):
+        idx = path.find(sep)
+        if idx != -1:
+            path = path[:idx]
+    if hot_root:
+        hr = hot_root.replace("\\", "/").rstrip("/")
+        if hr and (path == hr or path.startswith(hr + "/")):
+            path = path[len(hr):]
+    segments = [seg for seg in path.split("/") if seg]
+    if segments and hot_collection and segments[0] == hot_collection:
+        segments = segments[1:]
+    elif segments and segments[0] == "hot":
+        segments = segments[1:]
+    if len(segments) >= 2:
+        return segments[0].lower()
+    return None
+
+
+def _apply_prefer_domains_boost(
+    hits: list[dict[str, Any]],
+    prefer_domains: list[str],
+    *,
+    boost: float,
+    hot_collection: Optional[str],
+    hot_root: Optional[str],
+) -> list[dict[str, Any]]:
+    """Multiply scores of preferred-domain hot hits by ``boost`` (>= 1.0) and re-rank.
+
+    Retains all cross-domain hits in the candidate set (``REQ-RET-05``).
+    Empty ``prefer_domains`` is a strict no-op.
+    """
+    if boost < 1.0:
+        raise ValueError(f"prefer_domain_boost must be >= 1.0, got {boost!r}")
+    prefer = {str(d).strip().lower() for d in prefer_domains if str(d).strip()}
+    if not prefer or not hits:
+        return hits
+
+    indexed: list[tuple[int, float, dict[str, Any]]] = []
+    for orig_idx, hit in enumerate(hits):
+        item = dict(hit)
+        dom = _hit_domain(item, hot_collection=hot_collection, hot_root=hot_root)
+        raw_score = item.get("score")
+        base_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
+        if dom is not None and dom in prefer:
+            boosted = round(base_score * boost, 6)
+            if isinstance(raw_score, (int, float)):
+                item["score"] = boosted
+            sort_score = boosted
+        else:
+            sort_score = base_score
+        indexed.append((orig_idx, sort_score, item))
+
+    indexed.sort(key=lambda entry: (-entry[1], entry[0]))
+    return [entry[2] for entry in indexed]
+
 def render_pack(*, project: str, role: str, task: str, objective: str,
                 hot: list[dict], cold: list[dict],
                 exclusions: list[str], assumptions: list[str], risks: list[str],
@@ -383,12 +454,13 @@ def compile_pack_data(
     spec = get_role(request.role)
 
     is_live = recall_results is None
+    adapter_roots: dict[str, str] = dict(config.qmd.collection_roots)
     if is_live:
-        from ..adapters import qmd as qmd_adapter
-        recall_results = qmd_adapter.recall(
+        from ..adapters.base import get_recall_adapter
+        adapter = get_recall_adapter(config, runner=recall_runner)
+        adapter_roots = adapter.collection_roots()
+        recall_results = adapter.recall(
             request.task,
-            qmd=config.qmd,
-            runner=recall_runner,
             include_cold=spec.include_cold,
         )
 
@@ -397,12 +469,11 @@ def compile_pack_data(
     raw_cold = list(recall_results.get("cold", [])) if spec.include_cold else []
 
     if is_live:
-        collection_roots = dict(config.qmd.collection_roots)
         hot_hits, hot_excluded = _hydrate_and_filter_live(
             raw_hot,
             tier="hot",
             max_admissibility=max_admissibility,
-            collection_roots=collection_roots,
+            collection_roots=adapter_roots,
         )
         if spec.include_cold and raw_cold:
             hot_citations = _scan_hot_citations(config.hot_root)
@@ -410,7 +481,7 @@ def compile_pack_data(
                 raw_cold,
                 tier="cold",
                 max_admissibility=max_admissibility,
-                collection_roots=collection_roots,
+                collection_roots=adapter_roots,
                 hot_citations=hot_citations,
             )
         else:
@@ -421,6 +492,15 @@ def compile_pack_data(
             cold_hits, cold_excluded = _filter_injected_hits(raw_cold, max_admissibility)
         else:
             cold_hits, cold_excluded = [], 0
+
+    if request.prefer_domains:
+        hot_hits = _apply_prefer_domains_boost(
+            hot_hits,
+            request.prefer_domains,
+            boost=config.prefer_domain_boost,
+            hot_collection=config.qmd.hot_collection,
+            hot_root=config.hot_root,
+        )
 
     hot = hot_hits[: request.max_hot]
     cold = cold_hits[: request.max_cold] if spec.include_cold else []

@@ -42,7 +42,7 @@ jobs:
         run: |
           PATTERN='BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{16,}|/home/|/Users/|C:\\Users|/mnt/c/Users/'
           if [ -n "${EXTRA:-}" ]; then PATTERN="$PATTERN|$EXTRA"; fi
-          out=$(grep -rnIE "$PATTERN" src tests docs examples README.md CONTRIBUTING.md pyproject.toml) && rc=0 || rc=$?
+          out=$(grep -rnIE "$PATTERN" src tests docs decisions examples README.md CONTRIBUTING.md pyproject.toml) && rc=0 || rc=$?
           if [ "$rc" -eq 0 ]; then
             echo "::error::privacy gate matched a forbidden pattern:"; echo "$out"; exit 1
           fi

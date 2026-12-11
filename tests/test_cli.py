@@ -186,13 +186,22 @@ def test_audit_hot_with_config(tmp_path, synth_corpus):
     assert rc == 0
 
 
-def _write_exec(path, body: str) -> str:
+def _write_exec(path, py_body: str) -> str:
     import stat
+    import sys
 
-    path.write_text(body, encoding="utf-8")
+    if sys.platform == "win32":
+        py_file = path.with_suffix(".py")
+        py_file.write_text(py_body, encoding="utf-8")
+        cmd_file = path.with_suffix(".cmd")
+        cmd_file.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n',
+            encoding="utf-8",
+        )
+        return str(cmd_file)
+    path.write_text(f"#!{sys.executable}\n{py_body}", encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return str(path)
-
 
 def test_readonly_and_dry_run_commands_perform_zero_writes_to_corpus(tmp_path):
     # REQ-IF-01: doctor, observe, delta, audit, pack, dry-run baseline, dry-run cadence
@@ -300,9 +309,11 @@ def test_all_subcommands_emit_valid_json_and_pack_json_redacts_exclusions(
     mock_qmd = _write_exec(
         tmp_path / "mock_qmd",
         (
-            "#!/usr/bin/env bash\n"
-            "if [ \"$1\" = \"--version\" ]; then echo 'qmd 1.0.0'; exit 0; fi\n"
-            f"printf '%s\\n' '{hot_hits}'\n"
+            "import sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--version':\n"
+            "    print('qmd 1.0.0')\n"
+            "    sys.exit(0)\n"
+            f"print({hot_hits!r})\n"
         ),
     )
     cfg = cfg.with_overrides(
@@ -374,12 +385,14 @@ def test_all_subcommands_emit_valid_json_and_pack_json_redacts_exclusions(
     mock_qmd_both = _write_exec(
         tmp_path / "mock_qmd_both",
         (
-            "#!/usr/bin/env bash\n"
-            "if [ \"$1\" = \"--version\" ]; then echo 'qmd 1.0.0'; exit 0; fi\n"
-            "for a in \"$@\"; do\n"
-            f"  if [ \"$a\" = \"--index\" ]; then printf '%s\\n' '{cold_hits}'; exit 0; fi\n"
-            "done\n"
-            f"printf '%s\\n' '{hot_hits}'\n"
+            "import sys\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == '--version':\n"
+            "    print('qmd 1.0.0')\n"
+            "    sys.exit(0)\n"
+            "if '--index' in sys.argv:\n"
+            f"    print({cold_hits!r})\n"
+            "else:\n"
+            f"    print({hot_hits!r})\n"
         ),
     )
     cfg_both = cfg.with_overrides(
@@ -408,8 +421,11 @@ def test_cadence_apply_exits_1_on_promotion_failure_or_reindex_error(tmp_path, s
     from context_engine.models import QmdConfig
 
     cfg, _ = synth_corpus
-    ok_qmd = _write_exec(tmp_path / "ok_qmd", "#!/usr/bin/env bash\necho ok\nexit 0\n")
-    fail_qmd = _write_exec(tmp_path / "fail_qmd", "#!/usr/bin/env bash\necho fail >&2\nexit 1\n")
+    ok_qmd = _write_exec(tmp_path / "ok_qmd", "print('ok')\n")
+    fail_qmd = _write_exec(
+        tmp_path / "fail_qmd",
+        "import sys\nprint('fail', file=sys.stderr)\nsys.exit(1)\n",
+    )
 
     # 1. Clean corpus + passing reindex -> exit 0
     cfg_ok = cfg.with_overrides(qmd=QmdConfig(bin=ok_qmd, cwd=str(tmp_path)))

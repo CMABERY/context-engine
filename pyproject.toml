@@ -45,7 +45,10 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.10",
 ]
-
+embeddings = [
+    "fastembed>=0.3",
+    "sqlite-vec>=0.1",
+]
 [project.scripts]
 context-engine = "context_engine.cli:main"
 

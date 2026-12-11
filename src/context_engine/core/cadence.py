@@ -22,6 +22,7 @@ import tempfile
 from ..config import ConfigError, require_configured, resolve_manifest_path
 from ..models import EngineConfig
 from ..utils import manifests
+from ..utils.locks import CorpusLock, lock_path_for
 from . import classify as _classify
 from . import (
     delta,
@@ -360,32 +361,32 @@ def layer0_step(cfg: EngineConfig, manifest_path: str, apply: bool) -> dict:
         exclude_globs=cfg.exclude_globs, path_style=cfg.path_style)
 
 def reindex_step(cfg: EngineConfig, apply: bool, runner=None) -> dict:
-    """Stage 8: refresh the recall index via the qmd adapter.
+    """Stage 8: refresh the recall index via the configured recall adapter.
 
     A missing/failed backend is reported, never fatal — the corpus mutations from
     earlier stages are already logged and reversible; reindex can be re-run.
     """
     import subprocess
 
-    from ..adapters import qmd as qmd_adapter
+    from ..adapters.base import get_recall_adapter
+
     try:
-        return qmd_adapter.reindex(qmd=cfg.qmd, runner=runner, apply=apply)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"error": f"{type(exc).__name__}: {exc}", "skipped": True}
+        adapter = get_recall_adapter(cfg, runner=runner)
+        return adapter.reindex(apply=apply)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "skipped": True}
 
 
 # ---------------------------------------------------------------------------
 # Top-level orchestration
 # ---------------------------------------------------------------------------
 
-def run(cfg: EngineConfig, apply: bool = False, runner=None,
-        manifest_path: str | None = None) -> dict:
-    """Full pipeline. Dry-run reports the plan; apply executes + logs.
-
-    Stage 0 (Layer-0 dedup) runs FIRST so detect sees the deduped tree.
-    """
-    if apply:
-        require_configured(cfg)
+def _run_pipeline(
+    cfg: EngineConfig,
+    apply: bool,
+    runner=None,
+    manifest_path: str | None = None,
+) -> dict:
     mp = manifest_path or resolve_manifest_path(cfg, "cadence")
     l0 = layer0_step(cfg, mp, apply)
     # Dry-run must not mutate the configured index_db -> detect via a throwaway db.
@@ -417,6 +418,21 @@ def run(cfg: EngineConfig, apply: bool = False, runner=None,
     }
 
 
+def run(cfg: EngineConfig, apply: bool = False, runner=None,
+        manifest_path: str | None = None) -> dict:
+    """Full pipeline. Dry-run reports the plan; apply executes + logs.
+
+    Stage 0 (Layer-0 dedup) runs FIRST so detect sees the deduped tree.
+    Mutating runs (``apply=True``) acquire the exclusive corpus lock
+    (``REQ-REL-02A``) before performing any write.
+    """
+    if apply:
+        require_configured(cfg)
+        with CorpusLock(lock_path_for(cfg.manifests_dir, cfg.org_root)):
+            return _run_pipeline(cfg, apply=True, runner=runner, manifest_path=manifest_path)
+    return _run_pipeline(cfg, apply=False, runner=runner, manifest_path=manifest_path)
+
+
 def baseline(cfg: EngineConfig, apply: bool, manifest_path: str | None = None) -> dict:
     """Record every currently-new corpus file as cadence-seen WITHOUT curating it.
 
@@ -425,10 +441,13 @@ def baseline(cfg: EngineConfig, apply: bool, manifest_path: str | None = None) -
     """
     if apply:
         require_configured(cfg)
+        with CorpusLock(lock_path_for(cfg.manifests_dir, cfg.org_root)):
+            mp = manifest_path or resolve_manifest_path(cfg, "baseline")
+            new = detect(cfg)
+            for f in new:
+                _seen(cfg, mp, f["path"], f["sha256"], f["size"], "baseline")
+            return {"baselined": len(new), "manifest_path": mp}
     mp = manifest_path or resolve_manifest_path(cfg, "baseline")
     # Dry-run baseline reports the new-set without touching the configured index.
-    new = detect(cfg) if apply else detect_readonly(cfg)
-    if apply:
-        for f in new:
-            _seen(cfg, mp, f["path"], f["sha256"], f["size"], "baseline")
+    new = detect_readonly(cfg)
     return {"baselined": len(new), "manifest_path": mp}
