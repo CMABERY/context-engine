@@ -70,42 +70,55 @@ def build(manifests_dir: str, out_db: str,
     out_dir = os.path.dirname(out_db_abs)
     os.makedirs(out_dir, exist_ok=True)
 
-    fd, tmp_db = tempfile.mkstemp(suffix=".sqlite", dir=out_dir)
+    fd, tmp_db = tempfile.mkstemp(prefix=".index-", suffix=".sqlite.tmp", dir=out_dir)
     os.close(fd)
-    conn = sqlite3.connect(tmp_db)
-    conn.execute(
-        "CREATE TABLE files (sha256 TEXT, path TEXT, current INTEGER, "
-        "tier TEXT, op TEXT)"
-    )
-    conn.execute("CREATE INDEX idx_sha ON files(sha256)")
-    rows = []
-    pattern = os.path.join(manifests_dir, "**", "*.jsonl")
-    for mf in sorted(glob.glob(pattern, recursive=True)):
-        with open(mf, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                sha = (rec.get("sha256") or "").upper()
-                if not sha or sha.startswith("WITHHELD"):
-                    continue
-                op = rec.get("op")
-                for key in ("dst_abs", "src_abs"):
-                    p = rec.get(key)
-                    if not p:
-                        continue
-                    rows.append((sha, p, 1 if os.path.exists(to_local(p)) else 0,
-                                 tier_for(p, tier_rules), op))
-    conn.executemany("INSERT INTO files VALUES (?,?,?,?,?)", rows)
-    conn.commit()
-    conn.close()
-    # Atomically move the freshly-built index into place (replaces any existing).
-    os.replace(tmp_db, out_db_abs)
-
+    conn: sqlite3.Connection | None = None
+    replaced = False
+    try:
+        conn = sqlite3.connect(tmp_db)
+        conn.execute(
+            "CREATE TABLE files (sha256 TEXT, path TEXT, current INTEGER, "
+            "tier TEXT, op TEXT)"
+        )
+        conn.execute("CREATE INDEX idx_sha ON files(sha256)")
+        rows = []
+        if os.path.isdir(manifests_dir):
+            pattern = os.path.join(manifests_dir, "**", "*.jsonl")
+            for mf in sorted(glob.glob(pattern, recursive=True)):
+                with open(mf, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        sha = (rec.get("sha256") or "").upper()
+                        if not sha or sha.startswith("WITHHELD"):
+                            continue
+                        op = rec.get("op")
+                        for key in ("dst_abs", "src_abs"):
+                            p = rec.get(key)
+                            if not p:
+                                continue
+                            rows.append((sha, p, 1 if os.path.exists(to_local(p)) else 0,
+                                         tier_for(p, tier_rules), op))
+        conn.executemany("INSERT INTO files VALUES (?,?,?,?,?)", rows)
+        conn.commit()
+        conn.close()
+        conn = None
+        # Atomically move the freshly-built index into place (replaces any existing).
+        os.replace(tmp_db, out_db_abs)
+        replaced = True
+    finally:
+        if conn is not None:
+            conn.close()
+        if not replaced and os.path.exists(tmp_db):
+            try:
+                os.unlink(tmp_db)
+            except OSError:
+                pass
 
 def resolve(db: str, sha256: str) -> dict:
     """Return ``{sha256, paths, path, current, tier}`` (case-insensitive lookup)."""

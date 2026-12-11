@@ -147,3 +147,145 @@ def test_probe_unavailable_on_error():
         raise OSError("not found")
     out = qmd.probe(qmd=CFG, runner=boom)
     assert out["available"] is False
+
+
+# --- REQ-RET-07B: explicit `--` option terminator --------------------------
+
+def test_commands_insert_double_dash_before_leading_dash_query():
+    hot_argv = qmd.hot_command("--index evil", CFG)
+    assert hot_argv == ["query", "--json", "--", "--index evil"]
+    cold_argv = qmd.cold_command("--index evil", CFG)
+    assert cold_argv == ["search", "--json", "--index", "cold", "--", "--index evil"]
+
+
+# --- login_shell ~ expansion & quoting -------------------------------------
+
+def test_build_shell_command_expands_tilde_safely():
+    cfg = QmdConfig(bin="~/my bin/qmd", cwd="~/work dir", login_shell=True)
+    cmd = qmd.build_shell_command(cfg, ["query", "--json", "--", "--index evil; rm -rf /"])
+    assert cmd.startswith('cd "$HOME"/')
+    assert '"$HOME"/' in cmd
+    assert "'--index evil; rm -rf /'" in cmd
+
+
+def _write_exec_script(path, body: str) -> str:
+    import stat
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
+def test_make_runner_login_shell_expands_tilde_end_to_end(tmp_path, monkeypatch):
+    # Live bash -lc check that ~ in both cwd and bin resolves against $HOME
+    monkeypatch.setenv("HOME", str(tmp_path))
+    work = tmp_path / "work dir"
+    work.mkdir()
+    script = _write_exec_script(
+        tmp_path / "bin" / "fake_qmd",
+        "#!/usr/bin/env bash\npwd\nprintf '%s\\n' \"$@\"\n",
+    )
+    assert script
+    cfg = QmdConfig(bin="~/bin/fake_qmd", cwd="~/work dir", login_shell=True)
+    out = qmd.make_runner(cfg)(["--version"])
+    lines = out.strip().splitlines()
+    assert lines[0] == str(work)
+    assert lines[1] == "--version"
+
+
+# --- REQ-RET-07: non-zero subprocess exit codes ----------------------------
+
+def test_make_runner_probe_recall_reindex_fail_on_nonzero_exit(tmp_path):
+    import pytest
+
+    script = _write_exec_script(
+        tmp_path / "fail_qmd",
+        "#!/usr/bin/env bash\necho 'qmd 9.9.9'\necho 'boom on stderr' >&2\nexit 1\n",
+    )
+    cfg = QmdConfig(bin=script, cwd=str(tmp_path))
+
+    # Direct make_runner raises QmdError carrying exit code
+    with pytest.raises(qmd.QmdError) as exc_info:
+        qmd.make_runner(cfg)(["--version"])
+    assert exc_info.value.returncode == 1
+    assert exc_info.value.timed_out is False
+
+    # probe reports available=False despite non-empty stdout
+    pr = qmd.probe(qmd=cfg)
+    assert pr["available"] is False
+    assert pr["returncode"] == 1
+
+    # recall reports backend failure
+    rec = qmd.recall("hello", qmd=cfg)
+    assert rec["ok"] is False
+    assert rec["hot"] == []
+    assert rec["error"] is not None
+    assert rec["error"]["returncode"] == 1
+
+    # reindex reports backend failure
+    rx = qmd.reindex(qmd=cfg, apply=True)
+    assert rx["ok"] is False
+    assert rx["returncode"] == 1
+    assert rx["error"]
+
+
+# --- REQ-RET-07A: strict stdout / stderr separation ------------------------
+
+def test_make_runner_separates_stdout_json_from_bracketed_stderr(tmp_path):
+    script = _write_exec_script(
+        tmp_path / "noisy_qmd",
+        (
+            "#!/usr/bin/env bash\n"
+            "echo '[INFO] loading model [v2]' >&2\n"
+            "printf '[{\"file\": \"qmd://hot/a.md\", \"score\": 0.88}]\\n'\n"
+            "echo '[INFO] done [ok]' >&2\n"
+        ),
+    )
+    cfg = QmdConfig(bin=script, cwd=str(tmp_path))
+    raw_stdout = qmd.make_runner(cfg)(qmd.hot_command("test", cfg))
+    assert "[INFO]" not in raw_stdout
+    rec = qmd.recall("test", qmd=cfg, include_cold=False)
+    assert rec["ok"] is True
+    assert len(rec["hot"]) == 1
+    assert rec["hot"][0]["path"] == "qmd://hot/a.md"
+    assert rec["hot"][0]["score"] == 0.88
+
+
+# --- REQ-PRF-04 / TBR-2: configurable subprocess timeout -------------------
+
+def test_default_timeout_is_60s_and_timeout_returns_structured_error(tmp_path):
+    import time
+
+    import pytest
+
+    assert QmdConfig().timeout_seconds == 60.0
+
+    sleeper = _write_exec_script(
+        tmp_path / "slow_qmd",
+        "#!/usr/bin/env bash\nsleep 5\n",
+    )
+    cfg = QmdConfig(bin=sleeper, cwd=str(tmp_path), timeout_seconds=0.2)
+
+    t0 = time.monotonic()
+    with pytest.raises(qmd.QmdError) as exc_info:
+        qmd.make_runner(cfg)(["--version"])
+    elapsed = time.monotonic() - t0
+    assert elapsed <= 1.0
+    assert exc_info.value.timed_out is True
+
+    t1 = time.monotonic()
+    rec = qmd.recall("q", qmd=cfg)
+    assert (time.monotonic() - t1) <= 1.0
+    assert rec["ok"] is False
+    assert rec["timed_out"] is True
+    assert rec["error"]["code"] == "timeout"
+
+    pr = qmd.probe(qmd=cfg)
+    assert pr["available"] is False
+    assert pr["timed_out"] is True
+
+    rx = qmd.reindex(qmd=cfg, apply=True)
+    assert rx["ok"] is False
+    assert rx["timed_out"] is True
+    assert rx["code"] == "timeout"

@@ -68,7 +68,7 @@ coverage_floors:
   GOVERNANCE_PROMPT: 0.95
   DECISION_LOG: 0.40
   FINISHED_REPORT: 0.80
-chunk_max_est_tokens: 850
+chunk_max_est_tokens: 900
 chunk_max_chars: 3600
 
 # --- naming / normalization ------------------------------------------------

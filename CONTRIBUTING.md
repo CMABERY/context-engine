@@ -21,14 +21,13 @@ Requires Python ≥ 3.10. The only runtime dependency is PyYAML; a recall backen
 ```bash
 ruff check src tests        # lint (blocking in CI)
 pytest -q                   # tests — must stay green (blocking in CI)
-mypy src                    # type check (advisory in CI)
+mypy src                    # type check (blocking in CI)
 ```
 
 Plus a **privacy gate** that fails the build on any secret, real host/home path,
-or corpus-specific token in tracked source/tests/examples. Add identifiers
-specific to *your* corpus via the `PRIVACY_TOKENS` repo variable — never hard-code
-them here. See `.github/workflows/ci.yml`.
-
+or corpus-specific token in tracked source/tests/docs/examples/config files.
+Add identifiers specific to *your* corpus via the `PRIVACY_TOKENS` repo
+variable — never hard-code them here. See `.github/workflows/ci.yml`.
 ## Conventions
 
 - **Tests are mandatory and synthetic.** Every change ships with tests that use

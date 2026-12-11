@@ -1,11 +1,14 @@
 from context_engine.core import neardup
 
 
-def test_normalize_title_strips_markers():
+def test_normalize_title_default_preserves_leading_x_and_opt_in_strips():
+    # REQ-GOV-08: leading 'x' is NOT stripped unless explicitly configured
     assert neardup.normalize_title("claude-Foo Bar (2).md") == "foo bar"
-    assert neardup.normalize_title("xModel Spec.md") == "model spec"
+    assert neardup.normalize_title("xml-spec.md") == "xml spec"
+    assert neardup.normalize_title("xss-guide.md") == "xss guide"
     assert neardup.normalize_title("Plain.md") == "plain"
-
+    # Opt-in custom prefix stripping
+    assert neardup.normalize_title("xModel Spec.md", strip_prefixes=["x"]) == "model spec"
 
 def test_shingles_and_jaccard():
     a = neardup.shingles("the quick brown fox jumps over", k=3)
@@ -28,17 +31,40 @@ def test_find_clusters_groups_near_identical(tmp_path):
     assert len(clusters[0]) == 2
 
 
-def test_pick_canonical_prefers_non_x_then_larger(tmp_path):
+def test_pick_canonical_default_no_x_penalty_and_opt_in_penalty(tmp_path):
+    # REQ-GOV-08: zero ranking penalty on leading 'x' by default
+    xml_spec = tmp_path / "xml-spec.md"
+    xml_spec.write_text("x" * 100, encoding="utf-8")
+    yml_spec = tmp_path / "yml-spec.md"
+    yml_spec.write_text("x" * 100, encoding="utf-8")
+    canonical_same, losers_same = neardup.pick_canonical([str(yml_spec), str(xml_spec)])
+    # Equal size, zero x-penalty -> lexicographically smallest path ("xml-spec.md") wins
+    assert canonical_same.endswith("xml-spec.md")
+    assert len(losers_same) == 1
+
     big = tmp_path / "big.md"
     big.write_text("x" * 100, encoding="utf-8")
     small = tmp_path / "small.md"
     small.write_text("x" * 10, encoding="utf-8")
     xfile = tmp_path / "xprefixed.md"
     xfile.write_text("x" * 1000, encoding="utf-8")
-    canonical, losers = neardup.pick_canonical([str(big), str(small), str(xfile)])
-    assert canonical.endswith("big.md")  # non-x, larger than small
-    assert len(losers) == 2
+    # Default: larger file wins even with leading 'x'
+    canonical_def, _ = neardup.pick_canonical([str(big), str(small), str(xfile)])
+    assert canonical_def.endswith("xprefixed.md")
+    # Opt-in penalize_prefixes=["x"]: non-x wins over larger x-prefixed file
+    canonical_opt, losers_opt = neardup.pick_canonical(
+        [str(big), str(small), str(xfile)], penalize_prefixes=["x"]
+    )
+    assert canonical_opt.endswith("big.md")
+    assert len(losers_opt) == 2
 
+
+def test_shingles_lf_and_crlf_frontmatter_identical():
+    # REQ-MNT-01A: CRLF frontmatter stripped identically to LF
+    lf = "---\nid: KB-1\ntitle: ignore me\n---\n\nalpha beta gamma delta epsilon zeta\n"
+    crlf = lf.replace("\n", "\r\n")
+    assert neardup.shingles(lf, k=3) == neardup.shingles(crlf, k=3)
+    assert not any("ignore" in s for s in neardup.shingles(crlf, k=3))
 
 def test_generic_stems_excluded(tmp_path):
     (tmp_path / "README.md").write_text("a a a a a a", encoding="utf-8")

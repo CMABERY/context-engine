@@ -18,6 +18,7 @@ import tempfile
 import yaml
 
 from ..utils import manifests as _manifests
+from ..utils.frontmatter import normalize_newlines, parse_frontmatter
 from ..utils.hashing import sha256_file
 from . import chunk_lint
 
@@ -36,19 +37,11 @@ def _artifact_basename(src: str) -> str:
 
 
 def _split_frontmatter(text: str) -> tuple[dict, str]:
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            try:
-                data = yaml.safe_load(text[4:end]) or {}
-            except yaml.YAMLError:
-                # Malformed source frontmatter: keep whole file as body
-                # (preserve-all) and prepend our valid block.
-                return {}, text
-            body = text[end + len("\n---\n"):]
-            if isinstance(data, dict):
-                return data, body
-    return {}, text
+    res = parse_frontmatter(text)
+    if res.has_frontmatter and res.valid:
+        return res.data, res.body
+    # Malformed or absent source frontmatter: keep whole file as body (preserve-all).
+    return {}, normalize_newlines(text)
 
 
 def build_artifact(*, body: str, sha256: str, title: str, src_path: str,

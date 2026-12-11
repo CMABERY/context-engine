@@ -13,17 +13,38 @@ def test_default_config_is_not_configured():
 
 
 def test_from_dict_sets_paths_and_qmd():
-    cfg = EngineConfig.from_dict({
-        "org_root": "/c/x", "live_roots": ["/c/x/live"], "hot_root": "/c/x/_hot",
-        "inbox_dir": "/c/x/_hot/_inbox", "index_db": "/c/x/_prov/i.sqlite",
-        "manifests_dir": "/c/x/_prov",
-        "qmd": {"bin": "/opt/qmd", "cold_index": "archive"},
-        "unknown_key": "ignored",
-    })
+    with pytest.warns(config.ConfigWarning, match="unknown_key"):
+        cfg = EngineConfig.from_dict({
+            "org_root": "/c/x", "live_roots": ["/c/x/live"], "hot_root": "/c/x/_hot",
+            "held_root": "/c/x/_held", "inbox_dir": "/c/x/_hot/_inbox",
+            "index_db": "/c/x/_prov/i.sqlite", "manifests_dir": "/c/x/_prov",
+            "qmd": {"bin": "/opt/qmd", "cold_index": "archive"},
+            "unknown_key": "ignored",
+        })
     assert cfg.is_configured() is True
     assert cfg.qmd.bin == "/opt/qmd"
     assert cfg.qmd.cold_index == "archive"
 
+
+def test_unknown_keys_warn_by_default_and_fail_under_strict(tmp_path):
+    # REQ-SEC-01A: EngineConfig and ProjectConfig warn by default, raise ConfigError on strict=True
+    eng_yml = tmp_path / "engine.yml"
+    eng_yml.write_text("hot_root: /c/x/_hot\nbogus_top_key: 123\n", encoding="utf-8")
+    with pytest.warns(config.ConfigWarning, match="bogus_top_key"):
+        cfg = config.load_config(str(eng_yml))
+    assert cfg.hot_root == "/c/x/_hot"
+    with pytest.raises(ConfigError, match="bogus_top_key"):
+        config.load_config(str(eng_yml), strict=True)
+    with pytest.raises(ConfigError, match="bogus_top_key"):
+        EngineConfig.from_dict({"bogus_top_key": 123}, strict=True)
+
+    proj_yml = tmp_path / "project.yml"
+    proj_yml.write_text("project: demo\nextra_unknown: true\n", encoding="utf-8")
+    with pytest.warns(config.ConfigWarning, match="extra_unknown"):
+        pcfg = config.load_project_config(str(proj_yml))
+    assert pcfg.project == "demo"
+    with pytest.raises(ConfigError, match="extra_unknown"):
+        config.load_project_config(str(proj_yml), strict=True)
 
 def test_to_dict_from_dict_roundtrip():
     cfg = EngineConfig.from_dict({
@@ -148,11 +169,25 @@ def test_find_config_walks_up(tmp_path):
 def test_require_configured(tmp_path):
     with pytest.raises(ConfigError):
         config.require_configured(EngineConfig())
-    cfg = EngineConfig(org_root="/c/x", live_roots=["/c/x/live"], hot_root="/c/x/_hot",
-                       inbox_dir="/c/x/_hot/_inbox", index_db="/c/x/i.sqlite",
-                       manifests_dir="/c/x/_prov")
-    config.require_configured(cfg)  # does not raise
+    full = dict(
+        org_root="/c/x", live_roots=["/c/x/live"], hot_root="/c/x/_hot",
+        held_root="/c/x/_held", inbox_dir="/c/x/_hot/_inbox",
+        index_db="/c/x/i.sqlite", manifests_dir="/c/x/_prov",
+    )
+    config.require_configured(EngineConfig(**full))  # does not raise
 
+    # REQ-IF-02: omitting any of the 7 required mutating paths (including held_root) fails
+    for required_field in (
+        "org_root", "live_roots", "hot_root", "held_root",
+        "inbox_dir", "index_db", "manifests_dir",
+    ):
+        partial = dict(full)
+        partial[required_field] = [] if required_field == "live_roots" else None
+        cfg_missing = EngineConfig(**partial)
+        assert cfg_missing.is_configured() is False
+        assert required_field in cfg_missing.missing_paths()
+        with pytest.raises(ConfigError, match=required_field):
+            config.require_configured(cfg_missing)
 
 def test_resolve_manifest_path_explicit():
     cfg = EngineConfig(manifest_path="/c/x/m.jsonl", manifests_dir="/c/x")

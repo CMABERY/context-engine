@@ -12,8 +12,18 @@ dependency. :mod:`context_engine.config` provides loading/validation helpers.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Optional
+
+
+class ConfigError(Exception):
+    """Raised when a config is missing, unparseable, or unsafe to use."""
+
+
+class ConfigWarning(UserWarning):
+    """Emitted when a config contains unrecognized keys under non-strict loading."""
+
 
 # ---------------------------------------------------------------------------
 # Generic policy defaults (corpus-agnostic)
@@ -71,6 +81,7 @@ DEFAULT_AGGRESSIVE_ARCHETYPES: list[str] = ["EXPLORATORY_CHAT"]
 # Leading export-tool prefixes stripped when deriving slugs/titles. Generic
 # assistant export conventions, not corpus-specific.
 DEFAULT_EXPORT_PREFIXES: list[str] = ["claude-", "chatgpt-"]
+DEFAULT_NEAR_DUP_THRESHOLD: float = 0.90
 
 # Basename stems whose identity lives in the parent dir — never near-dup clustered.
 DEFAULT_GENERIC_STEMS: list[str] = [
@@ -163,6 +174,7 @@ class QmdConfig:
     json_flag: str = "--json"
     rerank_floor: float = 0.30   # flags "weak" hot hits; does NOT gate cold
     cold_cap: int = 5            # max cold hits surfaced after dedup
+    timeout_seconds: float = 60.0  # per-subprocess timeout (REQ-PRF-04 / TBR-2)
     # Explicit collection-name -> root-directory mapping for live pack hydration.
     collection_roots: dict[str, str] = field(default_factory=dict)
 
@@ -173,6 +185,17 @@ class QmdConfig:
         data = dict(data or {})
         known = {f.name for f in fields(cls)}
         kwargs = {k: v for k, v in data.items() if k in known}
+        if "timeout_seconds" in kwargs:
+            raw_timeout = kwargs["timeout_seconds"]
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ValueError(
+                    f"qmd.timeout_seconds must be a positive number, got {raw_timeout!r}"
+                )
+            if float(raw_timeout) <= 0:
+                raise ValueError(
+                    f"qmd.timeout_seconds must be > 0, got {raw_timeout!r}"
+                )
+            kwargs["timeout_seconds"] = float(raw_timeout)
         if "collection_roots" in kwargs:
             raw_roots = kwargs["collection_roots"]
             if raw_roots is None:
@@ -187,16 +210,14 @@ class QmdConfig:
                 )
         return cls(**kwargs)
 
-
 # ---------------------------------------------------------------------------
 # Engine config
 # ---------------------------------------------------------------------------
 
 # Corpus path fields — these MUST be set for any mutating operation. Listed here
-# so validation and the CLI fail-safe can check them generically.
-_MUTATION_PATH_FIELDS = ("org_root", "live_roots", "hot_root", "inbox_dir",
-                         "index_db", "manifests_dir")
-
+# so validation and the CLI fail-safe can check them generically (REQ-IF-02).
+_MUTATION_PATH_FIELDS = ("org_root", "live_roots", "hot_root", "held_root",
+                         "inbox_dir", "index_db", "manifests_dir")
 
 @dataclass
 class EngineConfig:
@@ -234,13 +255,15 @@ class EngineConfig:
     coverage_floors: dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_COVERAGE_FLOORS))
     faithfulness_floor: float = 0.90
-    chunk_max_est_tokens: int = 850
+    chunk_max_est_tokens: int = 900
     chunk_max_chars: int = 3600
     export_prefixes: list[str] = field(
         default_factory=lambda: list(DEFAULT_EXPORT_PREFIXES))
     generic_stems: list[str] = field(
         default_factory=lambda: list(DEFAULT_GENERIC_STEMS))
-    near_dup_threshold: float = 0.90
+    near_dup_threshold: float = DEFAULT_NEAR_DUP_THRESHOLD
+    near_dup_strip_prefixes: list[str] = field(default_factory=list)
+    near_dup_penalize_prefixes: list[str] = field(default_factory=list)
     id_prefix: str = "KB-"
     default_status: str = "seeded"
     valid_statuses: list[str] = field(
@@ -256,14 +279,25 @@ class EngineConfig:
 
     # ------------------------------------------------------------------ #
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "EngineConfig":
-        """Build a config from a parsed YAML/JSON mapping (unknown keys ignored)."""
+    def from_dict(
+        cls, data: dict[str, Any] | None, *, strict: bool = False
+    ) -> "EngineConfig":
+        """Build a config from a parsed YAML/JSON mapping.
+
+        Unrecognized top-level keys emit :class:`ConfigWarning` by default and
+        raise :class:`ConfigError` when ``strict=True`` (``REQ-SEC-01A``).
+        """
         data = dict(data or {})
         qmd = QmdConfig.from_dict(data.pop("qmd", None))
         known = {f.name for f in fields(cls)} - {"qmd"}
+        unknown = sorted(k for k in data if k not in known)
+        if unknown:
+            msg = f"unrecognized EngineConfig key(s): {', '.join(unknown)}"
+            if strict:
+                raise ConfigError(msg)
+            warnings.warn(msg, ConfigWarning, stacklevel=2)
         kwargs = {k: v for k, v in data.items() if k in known}
         return cls(qmd=qmd, **kwargs)
-
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for f in fields(self):
@@ -411,13 +445,25 @@ class ProjectConfig:
     packs: ProjectPackConfig = field(default_factory=ProjectPackConfig)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "ProjectConfig":
+    def from_dict(
+        cls, data: dict[str, Any] | None, *, strict: bool = False
+    ) -> "ProjectConfig":
+        """Build a project config from a parsed YAML/JSON mapping.
+
+        Unrecognized top-level keys emit :class:`ConfigWarning` by default and
+        raise :class:`ConfigError` when ``strict=True`` (``REQ-SEC-01A``).
+        """
         data = dict(data or {})
         packs = ProjectPackConfig.from_dict(data.pop("packs", None))
         known = {f.name for f in fields(cls)} - {"packs"}
+        unknown = sorted(k for k in data if k not in known)
+        if unknown:
+            msg = f"unrecognized ProjectConfig key(s): {', '.join(unknown)}"
+            if strict:
+                raise ConfigError(msg)
+            warnings.warn(msg, ConfigWarning, stacklevel=2)
         kwargs = {k: v for k, v in data.items() if k in known}
         return cls(packs=packs, **kwargs)
-
     def to_pack_request(
         self, *, role: str, task: str, project: str | None = None,
         objective: str | None = None, max_hot: int | None = None,

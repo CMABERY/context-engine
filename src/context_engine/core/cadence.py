@@ -19,7 +19,7 @@ import os
 import shutil
 import tempfile
 
-from ..config import resolve_manifest_path
+from ..config import ConfigError, require_configured, resolve_manifest_path
 from ..models import EngineConfig
 from ..utils import manifests
 from . import classify as _classify
@@ -72,32 +72,52 @@ def _seen(cfg: EngineConfig, manifest_path: str, src_path: str, sha: str,
 # Stages
 # ---------------------------------------------------------------------------
 
-def detect(cfg: EngineConfig, db: str | None = None) -> list[dict]:
+def detect(
+    cfg: EngineConfig,
+    db: str | None = None,
+    *,
+    create_dirs: bool = True,
+) -> list[dict]:
     """Stage 1: (re)build the INDEX from manifests, return unseen ``*.md``.
 
     ``db`` defaults to ``cfg.index_db``. Pass an alternate path (e.g. a throwaway
-    one) to detect without touching the configured index — see ``detect_readonly``.
+    one) with ``create_dirs=False`` to detect without mutating any configured
+    corpus path — see ``detect_readonly``.
     """
-    db = db or cfg.index_db
-    os.makedirs(cfg.manifests_dir, exist_ok=True)
-    provenance.build(cfg.manifests_dir, db, cfg.effective_tier_rules())
-    return delta.new_files(cfg.live_roots, db, cfg.hot_root)
+    target_db = db or cfg.index_db
+    manifests_dir = cfg.manifests_dir
+    hot_root = cfg.hot_root
+    if not manifests_dir or not target_db or not hot_root:
+        raise ConfigError(
+            "detect requires manifests_dir, index_db, and hot_root to be configured"
+        )
+    if create_dirs:
+        os.makedirs(manifests_dir, exist_ok=True)
+    provenance.build(manifests_dir, target_db, cfg.effective_tier_rules())
+    return delta.new_files(
+        cfg.live_roots,
+        target_db,
+        hot_root,
+        exclude_globs=cfg.exclude_globs,
+        org_root=cfg.org_root,
+    )
 
 
 def detect_readonly(cfg: EngineConfig) -> list[dict]:
-    """``detect()`` that never touches the configured ``index_db``.
+    """``detect()`` that performs zero writes to any configured corpus path.
 
-    Builds the provenance index into a throwaway temporary database, so
-    read-only/dry-run commands (``observe``, ``delta``, ``cadence --dry-run``)
-    report the new-set without mutating any configured corpus path.
+    Builds the provenance index into a throwaway temporary database without
+    creating ``manifests_dir`` or touching ``index_db``, so read-only/dry-run
+    commands (``observe``, ``delta``, ``baseline --dry-run``, ``cadence --dry-run``)
+    uphold ``REQ-IF-01``.
     """
     tmpdir = tempfile.mkdtemp(prefix="ce-index-")
     try:
-        return detect(cfg, os.path.join(tmpdir, "index.sqlite"))
+        return detect(
+            cfg, os.path.join(tmpdir, "index.sqlite"), create_dirs=False
+        )
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-
-
 def _unique_inbox_name(inbox: str, name: str, sha: str) -> str:
     """Return an inbox filename that does not collide with an existing artifact.
 
@@ -129,51 +149,77 @@ def route(cfg: EngineConfig, manifest_path: str, rows: list[dict],
     queue = _queue_dir(cfg)
     seeded = queued = 0
     hints: dict[str, str] = {}  # inbox filename -> archetype (for gate routing)
+    failures: list[dict] = []
     for row in rows:
-        if row["aggressive"]:
+        try:
+            if row["aggressive"]:
+                if apply:
+                    atype = cfg.archetype_type_map.get(row["archetype"], "")
+                    suggested_domain = (
+                        cfg.domain_map.get(atype.lower(), cfg.default_domain)
+                        if atype else cfg.default_domain
+                    )
+                    instructions = cfg.distill_instructions.replace(
+                        "{faithfulness_floor}", str(cfg.faithfulness_floor)
+                    )
+                    distill_queue.enqueue(
+                        queue,
+                        source_path=row["path"],
+                        source_sha=row["sha256"],
+                        suggested_domain=suggested_domain,
+                        inbox_dir=inbox,
+                        archetype=row["archetype"],
+                        export_prefixes=cfg.export_prefixes,
+                        instructions=instructions,
+                        faithfulness_floor=cfg.faithfulness_floor,
+                    )
+                    _seen(cfg, manifest_path, row["path"], row["sha256"], row["size"],
+                          "queued-aggressive")
+                queued += 1
+                continue
             if apply:
-                distill_queue.enqueue(
-                    queue, source_path=row["path"], source_sha=row["sha256"],
-                    suggested_domain=cfg.default_domain, inbox_dir=inbox,
-                    export_prefixes=cfg.export_prefixes,
-                    faithfulness_floor=cfg.faithfulness_floor)
+                with open(row["path"], "r", encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read()
+                base = os.path.basename(row["path"])
+                title = os.path.splitext(base)[0]
+                atype = cfg.archetype_type_map.get(row["archetype"], "reference-note")
+                artifact = seed.build_artifact(
+                    body=raw + _LEDGER, sha256=row["sha256"], title=title,
+                    src_path=row["path"], artifact_type=atype,
+                    artifact_id=cfg.id_prefix + title.lower().replace(" ", "-")[:60],
+                    default_status=cfg.default_status)
+                os.makedirs(inbox, exist_ok=True)
+                # Disambiguate so a same-basename source can't overwrite a prior seed.
+                name = _unique_inbox_name(inbox, base, row["sha256"])
+                with open(os.path.join(inbox, name), "w", encoding="utf-8") as fh:
+                    fh.write(artifact)
+                hints[name] = row["archetype"]
                 _seen(cfg, manifest_path, row["path"], row["sha256"], row["size"],
-                      "queued-aggressive")
-            queued += 1
-            continue
-        if apply:
-            with open(row["path"], "r", encoding="utf-8", errors="replace") as fh:
-                raw = fh.read()
-            base = os.path.basename(row["path"])
-            title = os.path.splitext(base)[0]
-            atype = cfg.archetype_type_map.get(row["archetype"], "reference-note")
-            artifact = seed.build_artifact(
-                body=raw + _LEDGER, sha256=row["sha256"], title=title,
-                src_path=row["path"], artifact_type=atype,
-                artifact_id=cfg.id_prefix + title.lower().replace(" ", "-")[:60],
-                default_status=cfg.default_status)
-            os.makedirs(inbox, exist_ok=True)
-            # Disambiguate so a same-basename source can't overwrite a prior seed.
-            name = _unique_inbox_name(inbox, base, row["sha256"])
-            with open(os.path.join(inbox, name), "w", encoding="utf-8") as fh:
-                fh.write(artifact)
-            hints[name] = row["archetype"]
-            _seen(cfg, manifest_path, row["path"], row["sha256"], row["size"],
-                  "seeded-near-lossless")
-        seeded += 1
-    return {"seeded": seeded, "queued": queued, "hints": hints}
+                      "seeded-near-lossless")
+            seeded += 1
+        except Exception as exc:
+            failures.append({
+                "artifact": os.path.basename(str(row.get("path", ""))),
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+    return {"seeded": seeded, "queued": queued, "hints": hints, "failures": failures}
 
 
 def gate_and_promote(cfg: EngineConfig, manifest_path: str, hint: dict,
                      apply: bool) -> dict:
     """Stages 4-5: freshly evaluate and promote each inbox artifact.
 
-    Per-artifact failures are caught and reported, never fatal to the run.
-    ``hint`` is accepted for API compatibility; archetypes and verdicts are
-    always derived freshly inside :func:`promote.promote`.
+    Per-artifact failures (including malformed YAML frontmatter, gate failures,
+    or I/O errors) are isolated and reported so remaining valid artifacts
+    continue processing (``REQ-REL-04``). ``hint`` is accepted for API
+    compatibility; archetypes and verdicts are always derived freshly inside
+    :func:`promote.promote`.
     """
     del hint
     inbox = _inbox_dir(cfg)
+    hot_root = cfg.hot_root
+    if apply and not hot_root:
+        raise ConfigError("hot_root must be configured before promoting artifacts")
     promoted: list[str] = []
     failures: list[dict] = []
     inbox_mds = sorted(glob.glob(os.path.join(inbox, "*.md")))
@@ -181,9 +227,10 @@ def gate_and_promote(cfg: EngineConfig, manifest_path: str, hint: dict,
         name = os.path.basename(art)
         if not apply:
             continue
+        assert hot_root is not None
         try:
             res = _promote.promote(
-                art, cfg.hot_root, manifest_path,
+                art, hot_root, manifest_path,
                 index_db=cfg.index_db,
                 domain_map=cfg.domain_map, default_domain=cfg.default_domain,
                 coverage_floors=cfg.coverage_floors,
@@ -196,9 +243,13 @@ def gate_and_promote(cfg: EngineConfig, manifest_path: str, hint: dict,
             promoted.append(res["dst_abs"])
         except _promote.PromotionError as exc:
             failures.append({"artifact": name, "error": str(exc)})
+        except Exception as exc:
+            failures.append({
+                "artifact": name,
+                "error": f"{type(exc).__name__}: {exc}",
+            })
     return {"promoted": len(promoted), "promoted_paths": promoted,
             "failures": failures, "inbox_pending": len(inbox_mds)}
-
 
 def dedup_hot(cfg: EngineConfig, manifest_path: str, just_promoted: list[str],
               apply: bool, *, skipped_out: list[dict] | None = None) -> list[dict]:
@@ -219,8 +270,12 @@ def dedup_hot(cfg: EngineConfig, manifest_path: str, just_promoted: list[str],
             if n.lower().endswith(".md"):
                 md_files.append(os.path.join(dirpath, n))
     clusters = neardup.find_clusters(
-        md_files, threshold=cfg.near_dup_threshold,
-        export_prefixes=cfg.export_prefixes, generic_stems=cfg.generic_stems)
+        md_files,
+        threshold=cfg.near_dup_threshold,
+        export_prefixes=cfg.export_prefixes,
+        generic_stems=cfg.generic_stems,
+        strip_prefixes=cfg.near_dup_strip_prefixes,
+    )
     candidates: list[dict] = []
     for cluster in clusters:
         real_members = [
@@ -238,10 +293,14 @@ def dedup_hot(cfg: EngineConfig, manifest_path: str, just_promoted: list[str],
             continue
         established = [p for p in real_members if os.path.abspath(p) not in promoted]
         if established:
-            canonical, _ = neardup.pick_canonical(established)
+            canonical, _ = neardup.pick_canonical(
+                established, penalize_prefixes=cfg.near_dup_penalize_prefixes
+            )
             losers = [p for p in real_members if os.path.abspath(p) in promoted] + sym_members
         else:
-            canonical, real_losers = neardup.pick_canonical(real_members)
+            canonical, real_losers = neardup.pick_canonical(
+                real_members, penalize_prefixes=cfg.near_dup_penalize_prefixes
+            )
             losers = real_losers + sym_members
         for loser in losers:
             rel = os.path.relpath(loser, hot_root)
@@ -277,21 +336,28 @@ def dedup_hot(cfg: EngineConfig, manifest_path: str, just_promoted: list[str],
 
 def normalize_step(cfg: EngineConfig, manifest_path: str, apply: bool) -> list[dict]:
     """Stage 7: normalize hot frontmatter/encoding (idempotent)."""
-    return normalize.run(cfg.hot_root, cfg.index_db, manifest_path, apply=apply,
-                         id_prefix=cfg.id_prefix, valid_statuses=cfg.valid_statuses,
-                         status_map=cfg.status_map, default_status=cfg.default_status,
-                         path_style=cfg.path_style)
+    if not cfg.hot_root:
+        raise ConfigError("hot_root must be configured before normalizing")
+    backup_dir = (
+        os.path.join(cfg.held_root, "normalize-backups") if cfg.held_root else None
+    )
+    return normalize.run(
+        cfg.hot_root, cfg.index_db, manifest_path, apply=apply,
+        id_prefix=cfg.id_prefix, valid_statuses=cfg.valid_statuses,
+        status_map=cfg.status_map, default_status=cfg.default_status,
+        backup_dir=backup_dir, path_style=cfg.path_style)
 
 
 def layer0_step(cfg: EngineConfig, manifest_path: str, apply: bool) -> dict:
     """Stage 0: lossless dedup of the corpus (runs FIRST so detect sees it)."""
+    if not cfg.org_root or not cfg.held_root:
+        raise ConfigError("org_root and held_root must be configured for layer0")
     superseded = (cfg.superseded_root
-                  or os.path.join(cfg.held_root or "", "superseded-originals"))
+                  or os.path.join(cfg.held_root, "superseded-originals"))
     return layer0.run(
         org_root=cfg.org_root, live_roots=cfg.live_roots, held_root=cfg.held_root,
         superseded_root=superseded, manifest_path=manifest_path, apply=apply,
         exclude_globs=cfg.exclude_globs, path_style=cfg.path_style)
-
 
 def reindex_step(cfg: EngineConfig, apply: bool, runner=None) -> dict:
     """Stage 8: refresh the recall index via the qmd adapter.
@@ -318,6 +384,8 @@ def run(cfg: EngineConfig, apply: bool = False, runner=None,
 
     Stage 0 (Layer-0 dedup) runs FIRST so detect sees the deduped tree.
     """
+    if apply:
+        require_configured(cfg)
     mp = manifest_path or resolve_manifest_path(cfg, "cadence")
     l0 = layer0_step(cfg, mp, apply)
     # Dry-run must not mutate the configured index_db -> detect via a throwaway db.
@@ -332,6 +400,7 @@ def run(cfg: EngineConfig, apply: bool = False, runner=None,
     )
     norm = normalize_step(cfg, mp, apply) if apply else []
     idx = reindex_step(cfg, apply, runner=runner)
+    all_failures = list(routed.get("failures", [])) + list(gp["failures"])
     return {
         "manifest_path": mp,
         "layer0": l0,
@@ -340,7 +409,7 @@ def run(cfg: EngineConfig, apply: bool = False, runner=None,
         "queued": routed["queued"],
         "promoted": gp["promoted"],
         "inbox_pending": gp["inbox_pending"],
-        "failures": gp["failures"],
+        "failures": all_failures,
         "near_dup_moves": len(moves),
         "near_dup_skipped": near_dup_skipped,
         "normalized": sum(1 for p in norm if p.get("changed")),
@@ -354,6 +423,8 @@ def baseline(cfg: EngineConfig, apply: bool, manifest_path: str | None = None) -
     Run once (``--apply``) to establish the starting point so subsequent runs only
     act on content that arrives AFTER the baseline.
     """
+    if apply:
+        require_configured(cfg)
     mp = manifest_path or resolve_manifest_path(cfg, "baseline")
     # Dry-run baseline reports the new-set without touching the configured index.
     new = detect(cfg) if apply else detect_readonly(cfg)

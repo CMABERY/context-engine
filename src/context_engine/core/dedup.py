@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 
-from ..utils.hashing import _excluded, sha256_file
+from ..utils.hashing import _excluded, dir_excluded, sha256_file
 from ._cold_move import has_any_symlink_ancestor
 
 _VERSION_RE = re.compile(r"^(?P<stem>.+?) \((?P<n>\d+)\)(?P<ext>\.[^.]+)$")
@@ -106,7 +106,24 @@ def classify_version_pairs(
 
     for root in live_roots:
         root_abs = os.path.abspath(root)
-        for dirpath, _d, filenames in os.walk(root_abs):
+        for dirpath, dirnames, filenames in os.walk(root_abs):
+            rel_dir_base = os.path.relpath(dirpath, root_abs).replace(os.sep, "/")
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                rel_sub = d if rel_dir_base == "." else f"{rel_dir_base}/{d}"
+                if dir_excluded(rel_sub, excludes):
+                    continue
+                if org_abs is not None:
+                    sub_full = os.path.join(dirpath, d)
+                    try:
+                        if os.path.commonpath([sub_full, org_abs]) == org_abs:
+                            rel_org_sub = os.path.relpath(sub_full, org_abs).replace(os.sep, "/")
+                            if dir_excluded(rel_org_sub, excludes):
+                                continue
+                    except ValueError:
+                        pass
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
             names = set(filenames)
             for name in filenames:
                 if md_only and not name.lower().endswith(".md"):

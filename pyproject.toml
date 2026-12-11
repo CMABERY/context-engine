@@ -50,9 +50,9 @@ dev = [
 context-engine = "context_engine.cli:main"
 
 [project.urls]
-Homepage = "https://example.invalid/context-engine"
-Documentation = "https://example.invalid/context-engine/tree/main/docs"
-
+Homepage = "https://github.com/CMABERY/context-engine"
+Documentation = "https://github.com/CMABERY/context-engine/tree/main/docs"
+Repository = "https://github.com/CMABERY/context-engine"
 [tool.setuptools]
 package-dir = { "" = "src" }
 

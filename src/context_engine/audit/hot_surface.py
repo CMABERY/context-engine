@@ -21,10 +21,10 @@ from __future__ import annotations
 
 import os
 
-import yaml
-
 from ..core import chunk_lint, neardup
-from ..models import DEFAULT_DOMAIN_MAP
+from ..models import DEFAULT_DOMAIN_MAP, DEFAULT_NEAR_DUP_THRESHOLD
+from ..utils.frontmatter import parse_frontmatter
+from ..utils.secrets import scan_secrets
 
 DEFAULT_REQUIRED_FIELDS = ("id", "status", "sources")
 DEFAULT_OVERSIZE_BYTES = 51_200
@@ -32,17 +32,10 @@ _SKIP_BASENAMES = {"README.md", "_README.md"}
 
 
 def _split_frontmatter(text: str) -> tuple[dict | None, str]:
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            try:
-                data = yaml.safe_load(text[4:end])
-            except yaml.YAMLError:
-                return None, text[end + len("\n---\n"):]
-            body = text[end + len("\n---\n"):]
-            return (data if isinstance(data, dict) else None), body
-    return None, text
-
+    res = parse_frontmatter(text)
+    if not res.has_frontmatter or not res.valid:
+        return None, res.body
+    return res.data, res.body
 
 def _has_h1(body: str) -> bool:
     for line in body.splitlines():
@@ -58,13 +51,14 @@ def audit_text(text: str, *, required_fields=DEFAULT_REQUIRED_FIELDS,
     """Return a list of finding dicts for one artifact's text (empty = clean)."""
     domain_map = domain_map if domain_map is not None else DEFAULT_DOMAIN_MAP
     findings: list[dict] = []
+    for secret in scan_secrets(text):
+        findings.append({"rule": secret["rule"], "detail": secret["detail"]})
     fm, body = _split_frontmatter(text)
 
     if fm is None:
         findings.append({"rule": "frontmatter_invalid",
                          "detail": "missing or unparseable YAML frontmatter"})
-        return findings  # nothing else is checkable without frontmatter
-
+        return findings  # remaining checks require valid frontmatter
     for fld in required_fields:
         if fld not in fm or fm.get(fld) in (None, "", [], {}):
             findings.append({"rule": "missing_field",
@@ -97,11 +91,12 @@ def audit_text(text: str, *, required_fields=DEFAULT_REQUIRED_FIELDS,
 def audit_hot(hot_root: str, *, required_fields=DEFAULT_REQUIRED_FIELDS,
               domain_map: dict | None = None,
               oversize_bytes: int = DEFAULT_OVERSIZE_BYTES,
-              near_dup_threshold: float = 0.60,
+              near_dup_threshold: float = DEFAULT_NEAR_DUP_THRESHOLD,
               max_est_tokens: int = chunk_lint.DEFAULT_MAX_EST_TOKENS,
               max_chars: int = chunk_lint.DEFAULT_MAX_CHARS,
               export_prefixes: list[str] | None = None,
-              generic_stems: list[str] | None = None) -> dict:
+              generic_stems: list[str] | None = None,
+              strip_prefixes: list[str] | None = None) -> dict:
     """Audit every artifact under ``hot_root``. Returns a structured report."""
     findings: list[dict] = []
     md_files: list[str] = []
@@ -110,7 +105,7 @@ def audit_hot(hot_root: str, *, required_fields=DEFAULT_REQUIRED_FIELDS,
     for dirpath, dirnames, filenames in os.walk(hot_root):
         dirnames[:] = [d for d in dirnames if d != "_inbox"]
         for name in sorted(filenames):
-            if not name.endswith(".md") or name in _SKIP_BASENAMES:
+            if not name.lower().endswith(".md") or name in _SKIP_BASENAMES:
                 continue
             path = os.path.join(dirpath, name)
             md_files.append(path)
@@ -136,7 +131,8 @@ def audit_hot(hot_root: str, *, required_fields=DEFAULT_REQUIRED_FIELDS,
 
     near_dups = neardup.find_clusters(
         md_files, threshold=near_dup_threshold,
-        export_prefixes=export_prefixes, generic_stems=generic_stems)
+        export_prefixes=export_prefixes, generic_stems=generic_stems,
+        strip_prefixes=strip_prefixes)
     for cluster in near_dups:
         findings.append({"path": cluster[0], "rule": "near_duplicate",
                          "detail": f"near-dup cluster: {cluster}"})

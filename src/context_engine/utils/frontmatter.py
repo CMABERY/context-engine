@@ -87,6 +87,32 @@ def extract_raw_sha256s(text: str) -> set[str]:
     return {m.group(0).upper() for m in _RAW_SHA256_RE.finditer(text)}
 
 
+def update_fence_state(
+    line: str, in_fence: bool, fence_char: str, fence_len: int
+) -> tuple[bool, bool, str, int]:
+    """Update CommonMark fenced-code-block state for a single line (no trailing newline).
+
+    Returns ``(is_fence_line, new_in_fence, new_fence_char, new_fence_len)``.
+    """
+    fence_m = _FENCE_LINE_RE.match(line)
+    if not fence_m:
+        return False, in_fence, fence_char, fence_len
+    marker = fence_m.group(1)
+    trailing = fence_m.group(2)
+    is_valid_open = not (marker[0] == "`" and "`" in trailing)
+    is_valid_close = (
+        in_fence
+        and marker[0] == fence_char
+        and len(marker) >= fence_len
+        and trailing.strip() == ""
+    )
+    if not in_fence and is_valid_open:
+        return True, True, marker[0], len(marker)
+    if is_valid_close:
+        return True, False, "", 0
+    return True, in_fence, fence_char, fence_len
+
+
 def find_stripping_ledger(text: str) -> tuple[str, str]:
     """Split ``text`` into ``(text_without_ledger, ledger_body)``.
 
@@ -110,27 +136,10 @@ def find_stripping_ledger(text: str) -> tuple[str, str]:
 
     for line in lines:
         stripped_nl = line.rstrip("\n")
-        fence_m = _FENCE_LINE_RE.match(stripped_nl)
-        if fence_m:
-            marker = fence_m.group(1)
-            trailing = fence_m.group(2)
-            # CommonMark: a backtick fence info string cannot contain backticks
-            # (prevents single-line ```inline code``` from opening a code fence).
-            is_valid_open = not (marker[0] == "`" and "`" in trailing)
-            is_valid_close = (
-                in_fence
-                and marker[0] == fence_char
-                and len(marker) >= fence_len
-                and trailing.strip() == ""
-            )
-            if not in_fence and is_valid_open:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif is_valid_close:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
+        is_fence, in_fence, fence_char, fence_len = update_fence_state(
+            stripped_nl, in_fence, fence_char, fence_len
+        )
+        if is_fence:
             if ledger_level is not None:
                 ledger_lines.append(line)
             else:

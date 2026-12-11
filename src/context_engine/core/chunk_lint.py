@@ -16,7 +16,13 @@ surfaces can tune granularity without forking the linter.
 """
 from __future__ import annotations
 
-DEFAULT_MAX_EST_TOKENS = 850
+from ..utils.frontmatter import (
+    normalize_newlines,
+    parse_frontmatter,
+    update_fence_state,
+)
+
+DEFAULT_MAX_EST_TOKENS = 900
 DEFAULT_MAX_CHARS = 3600
 
 
@@ -30,11 +36,8 @@ def _strip_doc_header(body: str) -> str:
     so a header (frontmatter + '# Title') isn't mistaken for a malformed,
     heading-less content section.
     """
-    text = body
-    if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            text = text[end + len("\n---\n"):]
+    fm = parse_frontmatter(body)
+    text = fm.body if (fm.has_frontmatter and fm.valid) else normalize_newlines(body)
     out: list[str] = []
     skipping = True
     for line in text.splitlines(keepends=True):
@@ -47,17 +50,38 @@ def _strip_doc_header(body: str) -> str:
 
 
 def _split_sections(text: str) -> list[tuple[str | None, str]]:
-    lines = text.splitlines(keepends=True)
+    norm = normalize_newlines(text)
+    fm = parse_frontmatter(norm)
+    if fm.has_frontmatter and fm.valid:
+        prefix_len = len(norm) - len(fm.body)
+        fm_prefix = norm[:prefix_len]
+        scan_body = fm.body
+    else:
+        fm_prefix = ""
+        scan_body = norm
+
+    lines = scan_body.splitlines(keepends=True)
     sections: list[tuple[str | None, str]] = []
     cur_heading: str | None = None
-    cur_lines: list[str] = []
+    cur_lines: list[str] = [fm_prefix] if fm_prefix else []
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     def _is_h23(line: str) -> bool:
         s = line.lstrip()
         return s.startswith("## ") or s.startswith("### ")
 
     for line in lines:
-        if _is_h23(line):
+        stripped_nl = line.rstrip("\n")
+        is_fence, in_fence, fence_char, fence_len = update_fence_state(
+            stripped_nl, in_fence, fence_char, fence_len
+        )
+        if is_fence:
+            cur_lines.append(line)
+            continue
+        if not in_fence and _is_h23(line):
             if cur_heading is not None or "".join(cur_lines).strip():
                 sections.append((cur_heading, "".join(cur_lines)))
             cur_heading = line

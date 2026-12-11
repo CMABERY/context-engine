@@ -65,3 +65,39 @@ def test_audit_detects_near_duplicates(tmp_path):
             encoding="utf-8")
     report = hot_surface.audit_hot(str(hot), near_dup_threshold=0.5)
     assert any(f["rule"] == "near_duplicate" for f in report["findings"])
+
+
+def test_audit_hot_flags_secret_detected_without_echoing_secret(tmp_path):
+    # REQ-SEC-04: PEM private key, AWS AKIA, GitHub ghp_/github_pat_, inline bearer/API key
+    # Synthetic tokens are assembled dynamically so tracked test source stays privacy-gate clean.
+    pem_tok = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvgIBADANBg\n-----END " + "PRIVATE KEY-----"
+    aws_tok = "AKIA" + "IOSFODNN7EXAMPLE"
+    gh_classic_tok = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    pat_tok = "github_" + "pat_" + "11ABCDEFG_0123456789abcdefghij"
+    api_tok = "api_key = '" + "superSecretTokenValue987654321" + "'"
+    bearer_tok = "Authorization: Bearer " + "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+
+    for idx, secret_line in enumerate(
+        (pem_tok, aws_tok, gh_classic_tok, pat_tok, api_tok, bearer_tok)
+    ):
+        hot = tmp_path / f"_hot_{idx}"
+        hot.mkdir()
+        (hot / "leak.md").write_text(
+            "---\nid: KB-leak\nstatus: seeded\ntype: reference-note\n"
+            f"sources:\n  - sha256: {'A' * 64}\n---\n\n# Leak\n\n## S\n{secret_line}\n",
+            encoding="utf-8",
+        )
+        report = hot_surface.audit_hot(str(hot))
+        assert report["verdict"] == "FAIL"
+        rules = {f["rule"] for f in report["findings"]}
+        assert "secret_detected" in rules
+        # Never echo secret material back into finding details
+        for f in report["findings"]:
+            assert aws_tok not in f["detail"]
+            assert gh_classic_tok not in f["detail"]
+            assert pat_tok not in f["detail"]
+
+def test_audit_text_lf_and_crlf_identical():
+    # REQ-MNT-01A
+    assert hot_surface.audit_text(_GOOD) == []
+    assert hot_surface.audit_text(_GOOD.replace("\n", "\r\n")) == []

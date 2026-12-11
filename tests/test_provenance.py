@@ -132,3 +132,38 @@ def test_dangling_report_recoverable_by_name(tmp_path):
     assert r["exists"] is False
     assert r["recoverable_by_name"] is True
     assert r["dangling"] is False
+
+
+def test_build_cleans_up_temp_file_and_preserves_prior_index_on_exception(
+    tmp_path, monkeypatch
+):
+    # REQ-REL-01: mid-build exception leaves 0 temp files and prior index intact
+    import os
+
+    src = tmp_path / "live" / "a.md"
+    src.parent.mkdir()
+    src.write_text("prior content", encoding="utf-8")
+    sha = hashing.sha256_file(str(src))
+    manifests_dir = tmp_path / "_prov"
+    mp = str(manifests_dir / "m.jsonl")
+    manifests.append(
+        mp, op="seed", src_abs=str(src), dst_abs=str(src),
+        sha256=sha, size_bytes=src.stat().st_size, reason="r", stage="s",
+    )
+    idx_dir = tmp_path / "_idx"
+    idx_dir.mkdir()
+    db = str(idx_dir / "INDEX.sqlite")
+    provenance.build(str(manifests_dir), db)
+    prior_bytes = (idx_dir / "INDEX.sqlite").read_bytes()
+
+    def boom_replace(_src, _dst):
+        raise RuntimeError("injected mid-build failure")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(RuntimeError, match="injected mid-build failure"):
+        provenance.build(str(manifests_dir), db)
+
+    # 0 temp files left behind and prior index byte-identical + readable
+    assert sorted(os.listdir(idx_dir)) == ["INDEX.sqlite"]
+    assert (idx_dir / "INDEX.sqlite").read_bytes() == prior_bytes
+    assert provenance.resolve(db, sha)["current"] is True

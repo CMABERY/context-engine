@@ -54,7 +54,7 @@ def run(*, org_root: str, live_roots: list[str], held_root: str,
     skipped_seen: set[tuple[str, str]] = set()
     all_roots = list(live_roots) + [held_root]
 
-    raw_index = scan(org_root, excludes)
+    raw_index = scan(org_root, excludes, extensions=(".md",))
     # .md-scoped + exclude symlinks from duplicate sets (recording candidate symlinks).
     clean_index: dict[str, list[str]] = {}
     for sha, paths in raw_index.items():

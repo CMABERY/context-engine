@@ -304,3 +304,63 @@ def test_optional_hot_candidate_is_ungated_and_advisory(tmp_path):
     ops = {row["op"] for row in _manifest_rows(prov.manifest_path)}
     assert "ingest-hot-candidate" in ops
     assert str(candidates) in r.hot_candidate_path
+
+
+def test_hot_root_guard_rejects_hot_candidate_inside_hot_root_zero_writes(tmp_path):
+    # REQ-SEC-02B: reject hot_candidate_root resolving inside hot_root with zero writes
+    import os
+
+    hot_root = tmp_path / "_hot"
+    (hot_root / "reference").mkdir(parents=True)
+    cold_root = tmp_path / "_cold" / "ingested"
+    mp = tmp_path / "_provenance" / "m.jsonl"
+
+    # 1. Subdirectory of hot_root -> IngestError, zero writes
+    prov_sub = ingest_mod.IngestProvenance(
+        cold_root=str(cold_root),
+        manifest_path=str(mp),
+        hot_candidate_root=str(hot_root / "reference"),
+        hot_root=str(hot_root),
+    )
+    with pytest.raises(ingest_mod.IngestError, match="hot_root"):
+        ingest_mod.ingest([_record()], provenance=prov_sub)
+    assert not cold_root.exists()
+    assert not mp.exists()
+    assert list((hot_root / "reference").iterdir()) == []
+
+    # 2. Equal to hot_root itself -> IngestError, zero writes
+    prov_eq = ingest_mod.IngestProvenance(
+        cold_root=str(cold_root),
+        manifest_path=str(mp),
+        hot_candidate_root=str(hot_root),
+        hot_root=str(hot_root),
+    )
+    with pytest.raises(ingest_mod.IngestError, match="hot_root"):
+        ingest_mod.ingest([_record()], provenance=prov_eq)
+    assert not cold_root.exists()
+
+    # 3. Symlink pointing inside hot_root -> IngestError, zero writes
+    sym_cand = tmp_path / "sneaky_link"
+    os.symlink(str(hot_root / "reference"), str(sym_cand))
+    prov_sym = ingest_mod.IngestProvenance(
+        cold_root=str(cold_root),
+        manifest_path=str(mp),
+        hot_candidate_root=str(sym_cand),
+        hot_root=str(hot_root),
+    )
+    with pytest.raises(ingest_mod.IngestError, match="hot_root"):
+        ingest_mod.ingest([_record()], provenance=prov_sym)
+    assert not cold_root.exists()
+
+    # 4. Sibling staging directory outside hot_root succeeds even when hot_root is set
+    staging = tmp_path / "_hot_candidates"
+    prov_ok = ingest_mod.IngestProvenance(
+        cold_root=str(cold_root),
+        manifest_path=str(mp),
+        hot_candidate_root=str(staging),
+        hot_root=str(hot_root),
+    )
+    receipts = ingest_mod.ingest([_record()], provenance=prov_ok)
+    assert len(receipts) == 1
+    assert receipts[0].hot_candidate_path is not None
+    assert Path(receipts[0].hot_candidate_path).is_file()

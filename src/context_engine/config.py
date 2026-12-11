@@ -12,21 +12,31 @@ from typing import Optional
 
 import yaml
 
-from .models import EngineConfig, ProjectConfig
+from .models import ConfigError, ConfigWarning, EngineConfig, ProjectConfig
 from .utils.manifests import now_utc
 
 # Default config filename searched for in the cwd and its ancestors.
 CONFIG_FILENAME = "context-engine.yml"
 
+__all__ = [
+    "CONFIG_FILENAME",
+    "ConfigError",
+    "ConfigWarning",
+    "dump_config",
+    "find_config",
+    "load_config",
+    "load_or_find",
+    "load_project_config",
+    "require_configured",
+    "resolve_manifest_path",
+]
 
-class ConfigError(Exception):
-    """Raised when a config is missing, unparseable, or unsafe to use."""
 
-
-def load_config(path: str) -> EngineConfig:
+def load_config(path: str, *, strict: bool = False) -> EngineConfig:
     """Load and parse an engine config from ``path``.
 
-    Raises :class:`ConfigError` if the file is missing or not a YAML mapping.
+    Raises :class:`ConfigError` if the file is missing, not a YAML mapping,
+    or (when ``strict=True``) contains unrecognized top-level keys.
     """
     if not os.path.isfile(path):
         raise ConfigError(f"config file not found: {path}")
@@ -40,12 +50,12 @@ def load_config(path: str) -> EngineConfig:
     if not isinstance(data, dict):
         raise ConfigError(f"config root must be a mapping, got {type(data).__name__}")
     try:
-        return EngineConfig.from_dict(data)
+        return EngineConfig.from_dict(data, strict=strict)
     except ValueError as exc:
         raise ConfigError(f"invalid config ({path}): {exc}") from exc
 
 
-def load_project_config(path: str) -> ProjectConfig:
+def load_project_config(path: str, *, strict: bool = False) -> ProjectConfig:
     """Load a reusable project/profile pack config from ``path``."""
     if not os.path.isfile(path):
         raise ConfigError(f"project config file not found: {path}")
@@ -60,10 +70,9 @@ def load_project_config(path: str) -> ProjectConfig:
         raise ConfigError(
             f"project config root must be a mapping, got {type(data).__name__}")
     try:
-        return ProjectConfig.from_dict(data)
+        return ProjectConfig.from_dict(data, strict=strict)
     except ValueError as exc:
         raise ConfigError(f"invalid project config ({path}): {exc}") from exc
-
 
 def find_config(start: Optional[str] = None) -> Optional[str]:
     """Search ``start`` (default cwd) and its ancestors for ``context-engine.yml``.
@@ -81,17 +90,17 @@ def find_config(start: Optional[str] = None) -> Optional[str]:
         here = parent
 
 
-def load_or_find(path: Optional[str]) -> EngineConfig:
+def load_or_find(path: Optional[str], *, strict: bool = False) -> EngineConfig:
     """Load ``path`` if given, else discover a config; else return safe defaults.
 
     Never raises for a *missing* discovered config — returns an unconfigured
     (fail-safe) :class:`EngineConfig` so read-only commands still function.
     """
     if path:
-        return load_config(path)
+        return load_config(path, strict=strict)
     found = find_config()
     if found:
-        return load_config(found)
+        return load_config(found, strict=strict)
     return EngineConfig()
 
 
