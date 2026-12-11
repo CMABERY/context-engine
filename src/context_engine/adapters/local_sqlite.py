@@ -36,22 +36,25 @@ import sqlite3
 import struct
 import tempfile
 import threading
-import time
 from typing import Any, Callable, Optional
-from urllib.parse import quote
 
 from ..core.chunk_lint import _split_sections
 from ..models import EngineConfig
 from ..utils.frontmatter import normalize_newlines, parse_frontmatter
 from ..utils.hashing import dir_excluded, sha256_bytes
 from ..utils.paths import to_local
+from ..utils.sqlite_io import atomic_replace_sqlite as _atomic_replace_with_retry
+from ..utils.sqlite_io import is_sqlite as _is_sqlite
+from ..utils.sqlite_io import open_readonly as _open_readonly
 
-SCHEMA_VERSION = "local-sqlite@1"
+SCHEMA_VERSION = "local-sqlite@2"
 FEED_EVIDENCE_SCHEMA = "context-engine/feed-evidence@1"
 FINDING_SCHEMA = "context-engine/finding@1"
 FEEDBACK_SCHEMA = "context-engine/feedback@1"
 LINK_TYPES: tuple[str, ...] = ("related", "supersedes", "derived_from")
-_SQLITE_MAGIC = b"SQLite format 3\x00"
+_REQUIRED_COLD_COLUMNS: frozenset[str] = frozenset(
+    {"finding_id", "investigation_id", "citations_json"}
+)
 _SKIP_HOT_BASENAMES = {"README.md", "_README.md"}
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _RRF_K = 60.0
@@ -59,48 +62,23 @@ _RRF_K = 60.0
 Embedder = Callable[[list[str]], list[list[float]]]
 
 
-def _is_sqlite(path: str) -> bool:
-    try:
-        with open(path, "rb") as fh:
-            return fh.read(16) == _SQLITE_MAGIC
-    except OSError:
-        return False
-
-
-def _sqlite_ro_uri(path: str, *, immutable: bool = False) -> str:
-    abs_p = os.path.abspath(path).replace("\\", "/")
-    if not abs_p.startswith("/"):
-        abs_p = "/" + abs_p
-    encoded = quote(abs_p, safe="/:")
-    suffix = "&immutable=1" if immutable else ""
-    return f"file:{encoded}?mode=ro{suffix}"
-
-
-def _open_readonly(db_path: str, busy_timeout_ms: int) -> sqlite3.Connection:
-    effective_ms = max(int(busy_timeout_ms), 5000)
-    timeout_s = effective_ms / 1000.0
-    try:
-        conn = sqlite3.connect(
-            _sqlite_ro_uri(db_path, immutable=False),
-            uri=True,
-            timeout=timeout_s,
+def _check_schema(conn: sqlite3.Connection) -> Optional[str]:
+    """Return None if ``conn`` matches ``SCHEMA_VERSION`` and required columns, else a reason."""
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+    found = str(row[0]) if row else ""
+    if found != SCHEMA_VERSION:
+        return (
+            f"local_sqlite schema mismatch (found {found or 'unknown'!r}, "
+            f"expected {SCHEMA_VERSION!r}); run `context-engine reindex --apply`"
         )
-        conn.execute(f"PRAGMA busy_timeout = {effective_ms}")
-        conn.execute("PRAGMA query_only = ON")
-        # Probe schema readability; a WAL-mode DB inside a read-only directory
-        # without -shm needs immutable=1 to read with zero writes.
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        return conn
-    except sqlite3.OperationalError:
-        conn_imm = sqlite3.connect(
-            _sqlite_ro_uri(db_path, immutable=True),
-            uri=True,
-            timeout=timeout_s,
+    cold_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(cold_docs)").fetchall()}
+    missing = sorted(_REQUIRED_COLD_COLUMNS - cold_cols)
+    if missing:
+        return (
+            f"local_sqlite schema incomplete (missing cold_docs columns {missing}); "
+            f"run `context-engine reindex --apply`"
         )
-        conn_imm.execute(f"PRAGMA busy_timeout = {effective_ms}")
-        conn_imm.execute("PRAGMA query_only = ON")
-        return conn_imm
-
+    return None
 
 def _pack_vector(vec: list[float]) -> bytes:
     return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
@@ -340,40 +318,6 @@ def _default_fastembed_embedder(model_name: str) -> Embedder:
         return _embed
 
 
-def _atomic_replace_with_retry(src: str, dst: str, busy_timeout_ms: int) -> None:
-    """Atomically replace ``dst`` with ``src``.
-
-    Uses :func:`os.replace` on POSIX and uncontended Windows paths. On Windows,
-    if concurrent readers hold ``dst`` open so NTFS refuses ``os.replace``,
-    falls back to SQLite's transactional :meth:`sqlite3.Connection.backup`
-    under ``PRAGMA busy_timeout`` so active readers never stall or error.
-    """
-    effective_ms = max(int(busy_timeout_ms), 5000)
-    for attempt in range(3):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if attempt < 2:
-                time.sleep(0.01 * (attempt + 1))
-                continue
-            if os.name != "nt" or not os.path.exists(dst):
-                raise
-            timeout_s = effective_ms / 1000.0
-            src_conn = sqlite3.connect(
-                _sqlite_ro_uri(src, immutable=False), uri=True, timeout=timeout_s
-            )
-            dst_conn = sqlite3.connect(dst, timeout=timeout_s)
-            try:
-                dst_conn.execute(f"PRAGMA busy_timeout = {effective_ms}")
-                src_conn.backup(dst_conn)
-                dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                dst_conn.execute("PRAGMA journal_mode = DELETE")
-            finally:
-                dst_conn.close()
-                src_conn.close()
-            return
-
 
 class LocalSqliteAdapter:
     """Built-in standalone SQLite FTS5 (+ optional semantic hybrid) recall adapter."""
@@ -468,6 +412,14 @@ class LocalSqliteAdapter:
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = _open_readonly(self._db_path, self._config.recall.busy_timeout_ms)
+            mismatch = _check_schema(conn)
+            if mismatch is not None:
+                return {
+                    "available": False,
+                    "backend": self.backend_name,
+                    "db_path": self._db_path,
+                    "detail": mismatch,
+                }
             hot_cnt = conn.execute("SELECT COUNT(*) FROM hot_sections").fetchone()[0]
             emb_cnt = conn.execute(
                 "SELECT COUNT(*) FROM hot_sections WHERE embedding IS NOT NULL"
@@ -486,6 +438,7 @@ class LocalSqliteAdapter:
                 "available": True,
                 "backend": self.backend_name,
                 "db_path": self._db_path,
+                "schema": SCHEMA_VERSION,
                 "embedded_sections": int(emb_cnt),
                 "sqlite_vec": has_vec,
                 "detail": detail,
@@ -1004,14 +957,41 @@ class LocalSqliteAdapter:
 
         fts_query = _build_fts_query(query)
         conn: Optional[sqlite3.Connection] = None
+        hot_hits: list[dict[str, Any]] = []
+        cold_hits: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
         try:
             conn = _open_readonly(self._db_path, self._config.recall.busy_timeout_ms)
-            hot_hits = self._query_hot(conn, query, fts_query)
-            cold_hits = (
-                self._query_cold(conn, fts_query, hot_hits)
-                if include_cold
-                else []
-            )
+            mismatch = _check_schema(conn)
+            if mismatch is not None:
+                err = {"code": "schema_mismatch", "error": mismatch}
+                return {
+                    "ok": False,
+                    "hot": [],
+                    "cold": [],
+                    "tiers": [],
+                    "weak_hot": True,
+                    "error": err,
+                    "errors": [err],
+                    "timed_out": False,
+                }
+            try:
+                hot_hits = self._query_hot(conn, query, fts_query)
+            except sqlite3.Error as exc:
+                errors.append(
+                    {"code": "sqlite_error", "tier": "hot", "error": f"hot recall failed: {exc}"}
+                )
+            if include_cold:
+                try:
+                    cold_hits = self._query_cold(conn, fts_query, hot_hits)
+                except sqlite3.Error as exc:
+                    errors.append(
+                        {
+                            "code": "sqlite_error",
+                            "tier": "cold",
+                            "error": f"cold recall failed: {exc}",
+                        }
+                    )
         except sqlite3.Error as exc:
             err = {"code": "sqlite_error", "error": f"sqlite recall failed: {exc}"}
             return {
@@ -1038,13 +1018,13 @@ class LocalSqliteAdapter:
             float(hot_hits[0]["score"]) < self._config.recall.rerank_floor
         )
         return {
-            "ok": True,
+            "ok": not errors,
             "hot": hot_hits,
             "cold": cold_hits,
             "tiers": tiers,
             "weak_hot": weak_hot,
-            "error": None,
-            "errors": [],
+            "error": errors[0] if errors else None,
+            "errors": errors,
             "timed_out": False,
         }
 

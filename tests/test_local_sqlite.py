@@ -719,3 +719,54 @@ def test_contentless_fts_omits_duplicate_body_storage(tmp_path):
     assert rec["ok"] is True
     assert len(rec["hot"]) == 1
     assert len(rec["cold"]) == 1
+
+
+def test_schema_v1_mismatch_detected_in_probe_and_recall(tmp_path):
+    # A pre-Slice-4 local-sqlite@1 DB missing finding_id must be flagged by probe()
+    # and return schema_mismatch on recall(), then upgrade cleanly on reindex().
+    import sqlite3
+
+    cfg = _make_local_cfg(tmp_path)
+    assert cfg.hot_root
+    ref = Path(cfg.hot_root) / "reference"
+    ref.mkdir(parents=True)
+    (ref / "doc.md").write_text(
+        f"---\nid: KB-MIG\nstatus: stable\ntype: reference-note\n"
+        f"sources:\n  - sha256: {'B' * 64}\n---\n\n# Migration\n\n## Sec\nSchema upgrade token.\n",
+        encoding="utf-8",
+    )
+
+    adapter = LocalSqliteAdapter(cfg)
+    db_path = Path(adapter.db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta(key, value) VALUES ('schema', 'local-sqlite@1');
+            CREATE TABLE hot_sections (section_id INTEGER PRIMARY KEY, embedding BLOB);
+            CREATE TABLE cold_docs (cold_id INTEGER PRIMARY KEY, title TEXT);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    pr = adapter.probe()
+    assert pr["available"] is False
+    assert "schema mismatch" in pr["detail"]
+    assert "reindex --apply" in pr["detail"]
+
+    rec = adapter.recall("schema upgrade token", include_cold=True)
+    assert rec["ok"] is False
+    assert rec["error"]["code"] == "schema_mismatch"
+
+    rx = adapter.reindex(apply=True)
+    assert rx["ok"] is True
+    pr2 = adapter.probe()
+    assert pr2["available"] is True
+    assert pr2["schema"] == "local-sqlite@2"
+    rec2 = adapter.recall("schema upgrade token", include_cold=True)
+    assert rec2["ok"] is True
+    assert len(rec2["hot"]) == 1

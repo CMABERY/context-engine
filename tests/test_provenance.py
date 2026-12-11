@@ -204,3 +204,66 @@ def test_resolve_nonexistent_db_creates_zero_files(tmp_path):
     assert rec["current"] is False
     assert rec["paths"] == []
     assert not missing_db.exists()
+
+
+def test_provenance_concurrent_readers_during_build(tmp_path):
+    # REQ-REL-02: concurrent resolve() readers survive provenance.build() with zero errors
+    # on both POSIX and Windows NTFS.
+    import threading
+
+    from context_engine.utils import hashing, manifests
+
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir()
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    doc = live_dir / "doc.md"
+    doc.write_text("# Concurrent provenance\n", encoding="utf-8")
+    sha = hashing.sha256_file(str(doc))
+    manifests.append(
+        str(manifests_dir / "m.jsonl"),
+        op="baseline",
+        src_abs=None,
+        dst_abs=str(doc),
+        sha256=sha,
+        size_bytes=doc.stat().st_size,
+        reason="seed",
+        stage="test",
+        reversible=True,
+    )
+    db = str(tmp_path / "INDEX.sqlite")
+    rules = [(str(live_dir), "live")]
+    provenance.build(str(manifests_dir), db, rules)
+
+    stop = threading.Event()
+    errors: list[BaseException] = []
+    reads = 0
+    lock = threading.Lock()
+
+    def _reader() -> None:
+        nonlocal reads
+        while not stop.is_set():
+            try:
+                rec = provenance.resolve(db, sha)
+                if not rec["current"]:
+                    errors.append(RuntimeError(f"expected current=True, got {rec}"))
+                    return
+                with lock:
+                    reads += 1
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+                return
+
+    threads = [threading.Thread(target=_reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    try:
+        for _ in range(5):
+            provenance.build(str(manifests_dir), db, rules)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=10)
+
+    assert errors == []
+    assert reads > 0

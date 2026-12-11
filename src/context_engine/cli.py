@@ -330,6 +330,11 @@ def cmd_audit(args) -> int:
 def cmd_mcp(args) -> int:
     from .mcp_server import serve_stdio
 
+    try:
+        sys.stdin.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")  # type: ignore[union-attr]
+    except Exception:
+        pass
     cfg = load_or_find(args.config)
     serve_stdio(cfg, allow_cold_ingest=bool(args.allow_cold_ingest))
     return 0
@@ -427,6 +432,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Packs and reports use UTF-8 (em dashes, bullets); keep stdout consistent
     # across platforms/consoles when output is piped or redirected.
     try:
+        sys.stdin.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     except Exception:
         pass
