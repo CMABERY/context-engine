@@ -282,8 +282,25 @@ def cmd_reindex(args) -> int:
 
 def cmd_audit(args) -> int:
     from .audit import hot_surface
+    from .core import feedback as feedback_mod
 
     cfg = load_or_find(args.config)
+    if args.target == "feedback":
+        fb_root = cfg.ingest_root or cfg.held_root or ""
+        summary = feedback_mod.audit_feedback(fb_root)
+        if args.json:
+            _emit(summary, True)
+        else:
+            print(
+                f"audit feedback: {summary['total']} record(s) "
+                f"({summary['useful']} useful, {summary['not_useful']} not_useful)"
+            )
+            for item in summary["by_target"]:
+                print(
+                    f"  {item['not_useful']:>3} not_useful  "
+                    f"{item['useful']:>3} useful  {item['target']}"
+                )
+        return 0
     if args.target != "hot":
         print(f"error: unknown audit target {args.target!r}", file=sys.stderr)
         return 2
@@ -308,6 +325,14 @@ def cmd_audit(args) -> int:
         for rule, n in sorted(report["findings_by_rule"].items()):
             print(f"  {n:>4}  {rule}")
     return 0 if report["verdict"] == "PASS" else 1
+
+
+def cmd_mcp(args) -> int:
+    from .mcp_server import serve_stdio
+
+    cfg = load_or_find(args.config)
+    serve_stdio(cfg, allow_cold_ingest=bool(args.allow_cold_ingest))
+    return 0
 
 # ---------------------------------------------------------------------------
 # Parser
@@ -378,11 +403,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_audit = sub.add_parser("audit", parents=[parent],
                              help="read-only governance audit")
-    p_audit.add_argument("target", choices=["hot"], help="audit target")
+    p_audit.add_argument("target", choices=["hot", "feedback"], help="audit target")
     p_audit.set_defaults(func=cmd_audit)
 
-    return ap
+    p_mcp = sub.add_parser(
+        "mcp",
+        parents=[parent],
+        help="run stdio-only Model Context Protocol server (zero network sockets)",
+    )
+    p_mcp.add_argument(
+        "--allow-cold-ingest",
+        action="store_true",
+        help=(
+            "expose opt-in cold-only advisory write tools (ingest_finding, "
+            "record_feedback) confined beneath ingest_root (default: disabled)"
+        ),
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
+    return ap
 
 def main(argv: Optional[list[str]] = None) -> int:
     # Packs and reports use UTF-8 (em dashes, bullets); keep stdout consistent

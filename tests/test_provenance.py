@@ -72,7 +72,7 @@ def test_resolve_prefers_current_record(tmp_path):
 
     manifests_dir = tmp_path / "_prov"
     mp = str(manifests_dir / "m.jsonl")
-    sha = "ABCDEF0123456789"
+    sha = hashing.sha256_file(str(existing))
     manifests.append(mp, op="move", src_abs=None, dst_abs=str(existing),
                      sha256=sha, size_bytes=1, reason="r", stage="s")
     manifests.append(mp, op="move", src_abs=None, dst_abs=str(missing),
@@ -123,7 +123,7 @@ def test_dangling_report_recoverable_by_name(tmp_path):
     manifests_dir = tmp_path / "_prov"
     mp = str(manifests_dir / "m.jsonl")
     manifests.append(mp, op="promote", src_abs=None, dst_abs=str(present),
-                     sha256="AB", size_bytes=1, reason="r", stage="s")
+                     sha256=hashing.sha256_file(str(present)), size_bytes=1, reason="r", stage="s")
     db = str(tmp_path / "INDEX.sqlite")
     provenance.build(str(manifests_dir), db)
 
@@ -167,3 +167,40 @@ def test_build_cleans_up_temp_file_and_preserves_prior_index_on_exception(
     assert sorted(os.listdir(idx_dir)) == ["INDEX.sqlite"]
     assert (idx_dir / "INDEX.sqlite").read_bytes() == prior_bytes
     assert provenance.resolve(db, sha)["current"] is True
+
+
+def test_req_prv_03a_modified_file_marks_old_digest_not_current(tmp_path):
+    # REQ-PRV-03A: modifying a previously logged file on disk and rebuilding
+    # the provenance index marks the old digest row current=False.
+    src = tmp_path / "live" / "doc.md"
+    src.parent.mkdir()
+    src.write_text("version 1\n", encoding="utf-8")
+    old_sha = hashing.sha256_file(str(src))
+
+    manifests_dir = tmp_path / "_prov"
+    mp = str(manifests_dir / "m.jsonl")
+    manifests.append(
+        mp, op="seed", src_abs=str(src), dst_abs=str(src),
+        sha256=old_sha, size_bytes=src.stat().st_size, reason="v1", stage="s",
+    )
+    db = str(tmp_path / "INDEX.sqlite")
+    provenance.build(str(manifests_dir), db, [(str(tmp_path / "live"), "live")])
+    assert provenance.resolve(db, old_sha)["current"] is True
+
+    # Overwrite the same path on disk with different bytes and rebuild
+    src.write_text("version 2 mutated\n", encoding="utf-8")
+    new_sha = hashing.sha256_file(str(src))
+    assert new_sha != old_sha
+    provenance.build(str(manifests_dir), db, [(str(tmp_path / "live"), "live")])
+
+    rec_old = provenance.resolve(db, old_sha)
+    assert rec_old["current"] is False
+    assert any("doc.md" in p for p in rec_old["paths"])
+
+
+def test_resolve_nonexistent_db_creates_zero_files(tmp_path):
+    missing_db = tmp_path / "never_created.sqlite"
+    rec = provenance.resolve(str(missing_db), "A" * 64)
+    assert rec["current"] is False
+    assert rec["paths"] == []
+    assert not missing_db.exists()

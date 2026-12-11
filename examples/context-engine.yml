@@ -27,6 +27,7 @@ manifests_dir: /path/to/memory/_organized/_provenance
 index_db: /path/to/memory/_organized/_provenance/INDEX.sqlite
 # manifest_path:  (optional) fixed manifest file; omit to derive a timestamped
 #                 one per run under manifests_dir.
+# ingest_root: /path/to/memory/_organized/_held/ingest  # cold-only finding@1 / feedback@1 root
 
 # How absolute paths are stored in manifests: native | posix | windows
 path_style: native
@@ -92,3 +93,8 @@ near_dup_threshold: 0.90
 
 # --- audit -----------------------------------------------------------------
 oversize_bytes: 51200       # advisory artifact-size ceiling for `audit hot`
+
+# --- research findings & external citations (Slice 4) ----------------------
+citation_max_age_days: 7     # flag external citations older than 7d as stale
+finding_lede_max_chars: 240  # warn when finding lede exceeds 240 chars
+finding_detail_max_chars: 1200  # warn when finding detail exceeds 1200 chars
