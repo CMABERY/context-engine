@@ -96,3 +96,20 @@ orchestrator (orchestration pack)
 * On a missing fact: **stop and request a better pack**, don't guess.
 * Secrets, credentials, and PII are never admissible — if you see them, stop and
   report.
+
+## Stdio MCP Server (`context-engine mcp`)
+
+For MCP-capable clients, run the local stdio server (zero network sockets):
+
+```bash
+context-engine mcp --config ./context-engine.yml
+```
+
+- **Default (read-only):** exposes `compile_pack`, `recall`, `resolve_provenance`,
+  and `audit_hot` with `readOnlyHint=true` and zero filesystem writes.
+- **Opt-in cold-only write-back:** pass `--allow-cold-ingest` alongside a
+  configured `ingest_root` to expose `ingest_finding` (`context-engine/finding@1`)
+  and `record_feedback` (`context-engine/feedback@1`), strictly confined beneath
+  `ingest_root` (`advisory=true`, `is_truth_source=false`).
+- See [`docs/spelunk-research-guide.md`](spelunk-research-guide.md) for the
+  citation-enforced investigation workflow.

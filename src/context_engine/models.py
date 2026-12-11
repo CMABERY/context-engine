@@ -286,6 +286,9 @@ class EngineConfig:
     # Optional fixed manifest path; if unset, the engine derives a timestamped
     # one under manifests_dir per run.
     manifest_path: Optional[str] = None
+    # Optional cold-only ingest root for finding@1 / feedback@1 / opt-in MCP writes
+    # (REQ-IF-05 / REQ-IF-05A). Omitted from _MUTATION_PATH_FIELDS for ASM-2.
+    ingest_root: Optional[str] = None
 
     # --- recall backend ---
     qmd: QmdConfig = field(default_factory=QmdConfig)
@@ -327,6 +330,10 @@ class EngineConfig:
     oversize_bytes: int = 51_200
     # Preferred-domain hot-hit score multiplier (>= 1.0; REQ-RET-05 / TBR-6).
     prefer_domain_boost: float = DEFAULT_PREFER_DOMAIN_BOOST
+    # Slice 4 external citation TTL (days; TBR-4) and finding@1 length ceilings (TBR-5).
+    citation_max_age_days: int = 7
+    finding_lede_max_chars: int = 240
+    finding_detail_max_chars: int = 1200
 
     # ------------------------------------------------------------------ #
     @classmethod
@@ -360,6 +367,17 @@ class EngineConfig:
                     f"prefer_domain_boost must be >= 1.0, got {raw_boost!r}"
                 )
             kwargs["prefer_domain_boost"] = float(raw_boost)
+        for int_key, min_val in (
+            ("citation_max_age_days", 0),
+            ("finding_lede_max_chars", 1),
+            ("finding_detail_max_chars", 1),
+        ):
+            if int_key in kwargs:
+                raw_v = kwargs[int_key]
+                if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v < min_val:
+                    raise ValueError(
+                        f"{int_key} must be an integer >= {min_val}, got {raw_v!r}"
+                    )
         return cls(qmd=qmd, recall=recall, **kwargs)
 
     def to_dict(self) -> dict[str, Any]:
@@ -400,7 +418,12 @@ class EngineConfig:
         derived: list[tuple[str, str]] = []
         if self.hot_root:
             derived.append((self.hot_root, "hot"))
-        for cold in (self.superseded_root, self.held_root, self.near_dup_cold):
+        for cold in (
+            self.superseded_root,
+            self.held_root,
+            self.near_dup_cold,
+            self.ingest_root,
+        ):
             if cold:
                 derived.append((cold, "cold"))
         return derived

@@ -48,6 +48,8 @@ from ..utils.paths import to_local
 
 SCHEMA_VERSION = "local-sqlite@1"
 FEED_EVIDENCE_SCHEMA = "context-engine/feed-evidence@1"
+FINDING_SCHEMA = "context-engine/finding@1"
+FEEDBACK_SCHEMA = "context-engine/feedback@1"
 LINK_TYPES: tuple[str, ...] = ("related", "supersedes", "derived_from")
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _SKIP_HOT_BASENAMES = {"README.md", "_README.md"}
@@ -425,6 +427,8 @@ class LocalSqliteAdapter:
             ):
                 if candidate:
                     raw_roots.append(candidate)
+        if self._config.ingest_root:
+            raw_roots.append(self._config.ingest_root)
         deduped = _dedupe_roots(raw_roots)
         return [(f"cold-{i}", root) for i, root in enumerate(deduped)]
 
@@ -658,7 +662,10 @@ class LocalSqliteAdapter:
                 is_truth_source INTEGER NOT NULL,
                 work_unit_id TEXT NOT NULL,
                 source_ref TEXT NOT NULL,
-                sources_json TEXT NOT NULL
+                sources_json TEXT NOT NULL,
+                finding_id TEXT NOT NULL DEFAULT '',
+                investigation_id TEXT NOT NULL DEFAULT '',
+                citations_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE VIRTUAL TABLE cold_fts USING fts5(
                 title,
@@ -850,30 +857,71 @@ class LocalSqliteAdapter:
                 sha = sha256_bytes(raw_bytes)
                 text = raw_bytes.decode("utf-8", errors="replace")
 
+                finding_id = ""
+                investigation_id = ""
+                citations_json = "[]"
+
                 if low.endswith(".json"):
                     try:
                         payload = json.loads(text)
                     except (json.JSONDecodeError, ValueError):
                         continue
-                    if (
-                        not isinstance(payload, dict)
-                        or payload.get("schema") != FEED_EVIDENCE_SCHEMA
-                    ):
+                    if not isinstance(payload, dict):
                         continue
-                    kind = str(payload.get("kind") or "").strip()
-                    wu_id = str(payload.get("work_unit_id") or "").strip()
-                    source_ref = str(payload.get("source_ref") or "").strip()
-                    summary = str(payload.get("summary") or "").strip()
-                    custody = str(payload.get("custody_note") or "").strip()
-                    title = f"{kind}: {wu_id}".strip(": ") or os.path.splitext(name)[0]
-                    body = "\n".join(p for p in (summary, custody, source_ref) if p)
-                    admissibility = str(
-                        payload.get("admissibility") or "internal"
-                    ).strip().lower()
-                    advisory = 1 if payload.get("advisory", True) else 0
-                    is_truth = 1 if payload.get("is_truth_source", False) else 0
-                    sources_json = json.dumps(payload.get("sources") or [], ensure_ascii=False)
-                    doc_kind = FEED_EVIDENCE_SCHEMA
+                    schema = payload.get("schema")
+                    if schema == FEEDBACK_SCHEMA:
+                        # REQ-RET-06: Feedback records never enter live recall rankings.
+                        continue
+                    if schema == FEED_EVIDENCE_SCHEMA:
+                        kind = str(payload.get("kind") or "").strip()
+                        wu_id = str(payload.get("work_unit_id") or "").strip()
+                        source_ref = str(payload.get("source_ref") or "").strip()
+                        summary = str(payload.get("summary") or "").strip()
+                        custody = str(payload.get("custody_note") or "").strip()
+                        title = f"{kind}: {wu_id}".strip(": ") or os.path.splitext(name)[0]
+                        body = "\n".join(p for p in (summary, custody, source_ref) if p)
+                        admissibility = str(
+                            payload.get("admissibility") or "internal"
+                        ).strip().lower()
+                        advisory = 1 if payload.get("advisory", True) else 0
+                        is_truth = 1 if payload.get("is_truth_source", False) else 0
+                        sources_json = json.dumps(
+                            payload.get("sources") or [], ensure_ascii=False
+                        )
+                        doc_kind = FEED_EVIDENCE_SCHEMA
+                    elif schema == FINDING_SCHEMA:
+                        finding_id = str(payload.get("finding_id") or "").strip()
+                        investigation_id = str(payload.get("investigation_id") or "").strip()
+                        lede = str(payload.get("lede") or "").strip()
+                        detail = str(payload.get("detail") or "").strip()
+                        raw_cits = payload.get("citations")
+                        cits_list = raw_cits if isinstance(raw_cits, list) else []
+                        cit_text = "\n".join(
+                            f"{c.get('title', '')} {c.get('uri', '')}".strip()
+                            for c in cits_list
+                            if isinstance(c, dict)
+                        )
+                        title = (
+                            str(payload.get("title") or "").strip()
+                            or lede[:80]
+                            or finding_id
+                            or os.path.splitext(name)[0]
+                        )
+                        body = "\n".join(p for p in (lede, detail, cit_text) if p)
+                        wu_id = investigation_id
+                        source_ref = finding_id
+                        admissibility = str(
+                            payload.get("admissibility") or ""
+                        ).strip().lower()
+                        advisory = 1 if payload.get("advisory", True) else 0
+                        is_truth = 1 if payload.get("is_truth_source", False) else 0
+                        sources_json = json.dumps(
+                            payload.get("sources") or [], ensure_ascii=False
+                        )
+                        citations_json = json.dumps(cits_list, ensure_ascii=False)
+                        doc_kind = FINDING_SCHEMA
+                    else:
+                        continue
                 else:
                     fm = parse_frontmatter(text)
                     fm_data = fm.data if (fm.has_frontmatter and fm.valid) else {}
@@ -898,7 +946,8 @@ class LocalSqliteAdapter:
                 cur = conn.execute(
                     "INSERT INTO cold_docs(collection, rel_path, abs_path, sha256, doc_kind, "
                     "title, admissibility, advisory, is_truth_source, work_unit_id, "
-                    "source_ref, sources_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "source_ref, sources_json, finding_id, investigation_id, citations_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         collection,
                         rel_posix,
@@ -912,6 +961,9 @@ class LocalSqliteAdapter:
                         wu_id,
                         source_ref,
                         sources_json,
+                        finding_id,
+                        investigation_id,
+                        citations_json,
                     ),
                 )
                 cold_id = int(cur.lastrowid or 0)
@@ -1146,7 +1198,8 @@ class LocalSqliteAdapter:
         meta_rows = conn.execute(
             f"""
             SELECT cold_id, collection, rel_path, sha256, doc_kind,
-                   title, advisory, is_truth_source, work_unit_id, source_ref
+                   title, advisory, is_truth_source, work_unit_id, source_ref,
+                   finding_id, investigation_id, citations_json
             FROM cold_docs
             WHERE cold_id IN ({placeholders})
             """,
@@ -1181,6 +1234,11 @@ class LocalSqliteAdapter:
                 hit["schema"] = FEED_EVIDENCE_SCHEMA
                 hit["work_unit_id"] = str(r[8])
                 hit["source_ref"] = str(r[9])
+            elif doc_kind == FINDING_SCHEMA:
+                hit["schema"] = FINDING_SCHEMA
+                hit["finding_id"] = str(r[10])
+                hit["investigation_id"] = str(r[11])
+                hit["citations"] = json.loads(str(r[12]))
             hits.append(hit)
             if len(hits) >= cold_cap:
                 break

@@ -18,8 +18,10 @@ import hashlib
 import json
 import os
 import re
+from datetime import datetime
 from typing import Any, Optional
 
+from ..core.findings import FINDING_SCHEMA, evaluate_citation_staleness
 from ..models import (
     ADMISSIBILITY_LEVELS,
     EngineConfig,
@@ -120,17 +122,20 @@ def resolve_locator(
     return cand_real
 
 
-def _read_and_parse_file(file_path: str) -> tuple[bool, Optional[str], Optional[str]]:
-    """Read file bytes once and return ``(ok, sha256_upper, own_label_or_none)``.
+def _read_and_parse_file(
+    file_path: str,
+) -> tuple[bool, Optional[str], Optional[str], dict[str, Any]]:
+    """Read file bytes once and return ``(ok, sha256_upper, own_label, extra_meta)``.
 
-    Returns ``(False, None, None)`` on unreadable files, malformed frontmatter
-    or malformed JSON, or unrecognized ``admissibility`` labels.
+    Returns ``(False, None, None, {})`` on unreadable files, malformed frontmatter
+    or malformed JSON, unrecognized ``admissibility`` labels, or ``finding@1``
+    JSON files omitting their required explicit ``admissibility`` label.
     """
     try:
         with open(file_path, "rb") as fh:
             raw_bytes = fh.read()
     except OSError:
-        return False, None, None
+        return False, None, None, {}
 
     sha256 = hashlib.sha256(raw_bytes).hexdigest().upper()
     text = raw_bytes.decode("utf-8", errors="replace")
@@ -139,22 +144,38 @@ def _read_and_parse_file(file_path: str) -> tuple[bool, Optional[str], Optional[
         try:
             payload = json.loads(text)
         except (json.JSONDecodeError, ValueError):
-            return False, None, None
+            return False, None, None, {}
         if not isinstance(payload, dict):
-            return False, None, None
+            return False, None, None, {}
         ok_lbl, label = _parse_optional_label(payload.get("admissibility"))
         if not ok_lbl:
-            return False, None, None
-        return True, sha256, label
+            return False, None, None, {}
+        # Owner-approved Slice 4 policy: finding@1 requires explicit admissibility.
+        if payload.get("schema") == FINDING_SCHEMA and label is None:
+            return False, None, None, {}
+        extra: dict[str, Any] = {}
+        if payload.get("schema") == FINDING_SCHEMA:
+            extra["schema"] = FINDING_SCHEMA
+            if payload.get("finding_id"):
+                extra["finding_id"] = str(payload["finding_id"])
+            if payload.get("investigation_id"):
+                extra["investigation_id"] = str(payload["investigation_id"])
+            if isinstance(payload.get("citations"), list):
+                extra["citations"] = list(payload["citations"])
+        return True, sha256, label, extra
 
     fm = parse_frontmatter(text)
     if not fm.valid:
-        return False, None, None
+        return False, None, None, {}
     ok_lbl, label = _parse_optional_label(fm.data.get("admissibility"))
     if not ok_lbl:
-        return False, None, None
-    return True, sha256, label
-
+        return False, None, None, {}
+    extra_md: dict[str, Any] = {}
+    if fm.data.get("id"):
+        extra_md["artifact_id"] = str(fm.data["id"])
+    if isinstance(fm.data.get("citations"), list):
+        extra_md["citations"] = list(fm.data["citations"])
+    return True, sha256, label, extra_md
 
 def _scan_hot_citations(
     hot_root: Optional[str],
@@ -258,7 +279,7 @@ def _hydrate_and_filter_live(
             excluded_count += 1
             continue
 
-        ok_file, sha256, own_label = _read_and_parse_file(resolved)
+        ok_file, sha256, own_label, extra_meta = _read_and_parse_file(resolved)
         if not ok_file or sha256 is None:
             excluded_count += 1
             continue
@@ -282,6 +303,8 @@ def _hydrate_and_filter_live(
         hydrated = dict(hit)
         hydrated["sha256"] = sha256
         hydrated["admissibility"] = effective
+        for key, val in extra_meta.items():
+            hydrated[key] = val
         included.append(hydrated)
 
     return included, excluded_count
@@ -308,6 +331,59 @@ def _filter_injected_hits(
 
     return included, excluded_count
 
+
+
+def _attach_citations_and_staleness(
+    hits: list[dict[str, Any]],
+    *,
+    max_age_days: int,
+    now: Optional[datetime],
+) -> list[dict[str, Any]]:
+    """Attach external Citation metadata and staleness status (REQ-PCK-01A / REQ-PRV-06)."""
+    out: list[dict[str, Any]] = []
+    for hit in hits:
+        item = dict(hit)
+        raw_cits = item.get("citations")
+        if isinstance(raw_cits, list) and raw_cits:
+            st = evaluate_citation_staleness(
+                raw_cits, max_age_days=max_age_days, now=now
+            )
+            item["citations"] = st["citations"]
+            item["stale"] = bool(st["stale"])
+            if st["fetched_at"] is not None:
+                item["fetched_at"] = st["fetched_at"]
+        elif isinstance(item.get("fetched_at"), str) and item["fetched_at"].strip():
+            st = evaluate_citation_staleness(
+                [{"fetched_at": item["fetched_at"]}],
+                max_age_days=max_age_days,
+                now=now,
+            )
+            item["stale"] = bool(st["stale"])
+            if st["fetched_at"] is not None:
+                item["fetched_at"] = st["fetched_at"]
+        out.append(item)
+    return out
+
+
+def _stale_risk_lines(hits: list[dict[str, Any]], *, max_age_days: int) -> list[str]:
+    """Build explicit Risks lines for every included stale item (REQ-PCK-05)."""
+    lines: list[str] = []
+    for hit in hits:
+        if not hit.get("stale"):
+            continue
+        ident = (
+            hit.get("finding_id")
+            or hit.get("artifact_id")
+            or hit.get("id")
+            or hit.get("path")
+            or "unknown"
+        )
+        fetched_at = hit.get("fetched_at") or "unknown"
+        lines.append(
+            f"Stale external citation on {ident} (fetched_at={fetched_at}; "
+            f"exceeds {max_age_days}d TTL) — re-verify before acting."
+        )
+    return lines
 
 def _redacted_exclusion_note(tier: str, count: int) -> list[str]:
     if count <= 0:
@@ -441,6 +517,7 @@ def compile_pack_data(
     config: Optional[EngineConfig] = None,
     recall_runner=None,
     recall_results: Optional[dict] = None,
+    now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Compile a context pack and return a redacted structured payload + Markdown.
 
@@ -502,8 +579,20 @@ def compile_pack_data(
             hot_root=config.hot_root,
         )
 
-    hot = hot_hits[: request.max_hot]
-    cold = cold_hits[: request.max_cold] if spec.include_cold else []
+    hot = _attach_citations_and_staleness(
+        hot_hits[: request.max_hot],
+        max_age_days=config.citation_max_age_days,
+        now=now,
+    )
+    cold = (
+        _attach_citations_and_staleness(
+            cold_hits[: request.max_cold],
+            max_age_days=config.citation_max_age_days,
+            now=now,
+        )
+        if spec.include_cold
+        else []
+    )
     weak_hot = bool(recall_results.get("weak_hot", False))
     cold_excluded_reported = cold_excluded if spec.include_cold else 0
 
@@ -518,9 +607,11 @@ def compile_pack_data(
         risks.append(
             "Recall backend reported an error during retrieval; results may be incomplete."
         )
+    risks.extend(
+        _stale_risk_lines(hot + cold, max_age_days=config.citation_max_age_days)
+    )
     objective = request.objective or (
         f"Equip the {request.role} agent to act on the task using governed memory.")
-
     markdown = render_pack(
         project=request.project, role=request.role, task=request.task,
         objective=objective, hot=hot, cold=cold, exclusions=exclusions,
@@ -551,19 +642,26 @@ def compile_pack_data(
     }
 
 
-def compile_pack(request: PackRequest, *, config: Optional[EngineConfig] = None,
-                 recall_runner=None, recall_results: Optional[dict] = None,
-                 ) -> str:
+def compile_pack(
+    request: PackRequest,
+    *,
+    config: Optional[EngineConfig] = None,
+    recall_runner=None,
+    recall_results: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> str:
     """Compile a context pack for ``request``.
 
     Validates ``request.max_admissibility`` and ``request.role`` prior to any
-    recall call. When ``recall_results`` is omitted, runs recall via the qmd
-    adapter (skipping cold recall when ``spec.include_cold`` is False) and
-    hydrates every live hit directly from on-disk bytes.
+    recall call. When ``recall_results`` is omitted, runs recall via the
+    configured recall adapter (skipping cold recall when ``spec.include_cold``
+    is False), hydrates every live hit directly from on-disk bytes, and
+    attaches external Citation staleness before rendering.
     """
     return str(compile_pack_data(
         request,
         config=config,
         recall_runner=recall_runner,
         recall_results=recall_results,
+        now=now,
     )["markdown"])

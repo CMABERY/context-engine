@@ -17,10 +17,23 @@ import json
 import os
 import sqlite3
 import tempfile
+from urllib.parse import quote
 
+from ..utils.hashing import sha256_file
 from ..utils.paths import to_local, to_posix_mount
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+
+
+def _open_readonly(db_path: str) -> sqlite3.Connection:
+    abs_p = os.path.abspath(db_path).replace("\\", "/")
+    if not abs_p.startswith("/"):
+        abs_p = "/" + abs_p
+    uri = f"file:{quote(abs_p, safe='/:')}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 def _is_sqlite(path: str) -> bool:
@@ -82,6 +95,7 @@ def build(manifests_dir: str, out_db: str,
         )
         conn.execute("CREATE INDEX idx_sha ON files(sha256)")
         rows = []
+        disk_sha_cache: dict[str, str | None] = {}
         if os.path.isdir(manifests_dir):
             pattern = os.path.join(manifests_dir, "**", "*.jsonl")
             for mf in sorted(glob.glob(pattern, recursive=True)):
@@ -102,8 +116,18 @@ def build(manifests_dir: str, out_db: str,
                             p = rec.get(key)
                             if not p:
                                 continue
-                            rows.append((sha, p, 1 if os.path.exists(to_local(p)) else 0,
-                                         tier_for(p, tier_rules), op))
+                            local_p = to_local(p)
+                            if local_p not in disk_sha_cache:
+                                if os.path.isfile(local_p):
+                                    try:
+                                        disk_sha_cache[local_p] = sha256_file(local_p)
+                                    except OSError:
+                                        disk_sha_cache[local_p] = None
+                                else:
+                                    disk_sha_cache[local_p] = None
+                            disk_sha = disk_sha_cache[local_p]
+                            is_current = 1 if (disk_sha is not None and disk_sha == sha) else 0
+                            rows.append((sha, p, is_current, tier_for(p, tier_rules), op))
         conn.executemany("INSERT INTO files VALUES (?,?,?,?,?)", rows)
         conn.commit()
         conn.close()
@@ -121,16 +145,24 @@ def build(manifests_dir: str, out_db: str,
                 pass
 
 def resolve(db: str, sha256: str) -> dict:
-    """Return ``{sha256, paths, path, current, tier}`` (case-insensitive lookup)."""
+    """Return ``{sha256, paths, path, current, tier}`` (case-insensitive lookup).
+
+    Strictly read-only (``REQ-IF-04``): never creates or modifies ``db``.
+    """
     sha = sha256.upper()
-    conn = sqlite3.connect(db)
-    cur = conn.execute(
-        "SELECT path, current, tier FROM files WHERE sha256=? "
-        "ORDER BY current DESC, path",
-        (sha,),
-    )
-    recs = cur.fetchall()
-    conn.close()
+    if not db or not os.path.isfile(db):
+        return {"sha256": sha, "paths": [], "path": None,
+                "current": False, "tier": None}
+    conn = _open_readonly(db)
+    try:
+        cur = conn.execute(
+            "SELECT path, current, tier FROM files WHERE sha256=? "
+            "ORDER BY current DESC, path",
+            (sha,),
+        )
+        recs = cur.fetchall()
+    finally:
+        conn.close()
     if not recs:
         return {"sha256": sha, "paths": [], "path": None,
                 "current": False, "tier": None}
@@ -150,24 +182,27 @@ def dangling_report(db: str, artifact_paths: list[str]) -> list[dict]:
     Non-dangling if it currently exists OR a current-tier INDEX record shares its
     basename (recoverable by sha256 cross-join).
     """
-    conn = sqlite3.connect(db)
+    conn: sqlite3.Connection | None = _open_readonly(db) if (db and os.path.isfile(db)) else None
     report = []
-    for ap in artifact_paths:
-        local = to_local(ap)
-        exists = os.path.exists(local)
-        recoverable = False
-        if not exists:
-            base = os.path.basename(local.replace("\\", "/"))
-            cur = conn.execute(
-                "SELECT 1 FROM files WHERE current=1 AND path LIKE ? LIMIT 1",
-                ("%" + base + "%",),
-            )
-            recoverable = cur.fetchone() is not None
-        report.append({
-            "path": ap,
-            "exists": exists,
-            "recoverable_by_name": recoverable,
-            "dangling": (not exists) and (not recoverable),
-        })
-    conn.close()
+    try:
+        for ap in artifact_paths:
+            local = to_local(ap)
+            exists = os.path.exists(local)
+            recoverable = False
+            if not exists and conn is not None:
+                base = os.path.basename(local.replace("\\", "/"))
+                cur = conn.execute(
+                    "SELECT 1 FROM files WHERE current=1 AND path LIKE ? LIMIT 1",
+                    ("%" + base + "%",),
+                )
+                recoverable = cur.fetchone() is not None
+            report.append({
+                "path": ap,
+                "exists": exists,
+                "recoverable_by_name": recoverable,
+                "dangling": (not exists) and (not recoverable),
+            })
+    finally:
+        if conn is not None:
+            conn.close()
     return report
