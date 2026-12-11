@@ -134,3 +134,77 @@ def test_baseline_marks_everything_seen(synth_corpus):
     assert result["baselined"] == 2
     # after baseline, nothing is new
     assert cadence.detect(cfg) == []
+
+
+def test_cadence_run_records_near_dup_collision_in_near_dup_skipped(synth_corpus):
+    # REQ-SEC-02: cadence.dedup_hot + cadence.run near_dup_skipped surface
+    from context_engine.utils import hashing
+
+    cfg, _ = synth_corpus
+    cfg = cfg.with_overrides(near_dup_threshold=0.5)
+    ref = os.path.join(cfg.hot_root, "reference")
+    os.makedirs(ref, exist_ok=True)
+    common = " ".join(f"word{i}" for i in range(60))
+    # Established hot artifact
+    with open(os.path.join(ref, "spec.md"), "w", encoding="utf-8") as fh:
+        fh.write(f"# Spec\n\n## S\n{common} established.\n")
+
+    # New live source with near-identical text that will be seeded+promoted as spec (1).md
+    live = cfg.live_roots[0]
+    new_src = os.path.join(live, "spec (1).md")
+    with open(new_src, "w", encoding="utf-8") as fh:
+        fh.write(f"# Spec\n\n## S\n{common} incoming.\n")
+
+    # First run: pre-occupy near_dup_cold/reference/spec (1).md so move disambiguates to -<sha8>
+    cold_ref = os.path.join(cfg.near_dup_cold, "reference")
+    os.makedirs(cold_ref, exist_ok=True)
+    existing_cold = os.path.join(cold_ref, "spec (1).md")
+    with open(existing_cold, "w", encoding="utf-8") as fh:
+        fh.write("KEEP ME\n")
+
+    summary1 = cadence.run(cfg, apply=True, runner=_fake_reindex_runner)
+    assert summary1["promoted"] == 1
+    assert summary1["near_dup_moves"] == 1
+    assert summary1["near_dup_skipped"] == []
+    with open(existing_cold, encoding="utf-8") as fh:
+        assert fh.read() == "KEEP ME\n"
+    suffixed = [
+        f for f in os.listdir(cold_ref)
+        if f.startswith("spec (1)-") and f.endswith(".md")
+    ]
+    assert len(suffixed) == 1
+
+    # Second cadence.run: stage an inbox artifact whose promoted bytes hash to an
+    # already-occupied suffixed cold path -> cadence.run records near_dup_skipped!
+    src2 = os.path.join(live, "spec (2).md")
+    with open(src2, "w", encoding="utf-8") as fh:
+        fh.write(f"# Spec\n\n## S\n{common} second incoming.\n")
+    sha2 = hashing.sha256_file(src2)
+    os.makedirs(cfg.inbox_dir, exist_ok=True)
+    inbox_art = os.path.join(cfg.inbox_dir, "spec (2).md")
+    with open(inbox_art, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"---\nid: KB-spec2\ntype: reference-note\nstatus: seeded\n"
+            f"sources:\n  - sha256: {sha2}\n    path: {src2}\n---\n\n"
+            f"# Spec\n\n## S\n{common} second incoming.\n"
+        )
+    art2_sha8 = hashing.sha256_file(inbox_art)[:8].lower()
+    # Pre-occupy BOTH base and suffixed cold destinations for spec (2).md
+    base_cold2 = os.path.join(cold_ref, "spec (2).md")
+    suff_cold2 = os.path.join(cold_ref, f"spec (2)-{art2_sha8}.md")
+    with open(base_cold2, "w", encoding="utf-8") as fh:
+        fh.write("KEEP BASE 2\n")
+    with open(suff_cold2, "w", encoding="utf-8") as fh:
+        fh.write("KEEP SUFFIX 2\n")
+    # Mark src2 seen via baseline so cadence promotes the staged inbox_art directly
+    cadence.baseline(cfg, apply=True)
+    summary2 = cadence.run(cfg, apply=True, runner=_fake_reindex_runner)
+    assert summary2["promoted"] == 1
+    assert summary2["near_dup_moves"] == 0
+    promoted_hot2 = os.path.abspath(os.path.join(ref, "spec (2).md"))
+    assert os.path.exists(promoted_hot2)
+    assert {"src": promoted_hot2, "reason": "collision"} in summary2["near_dup_skipped"]
+    with open(base_cold2, encoding="utf-8") as fh:
+        assert fh.read() == "KEEP BASE 2\n"
+    with open(suff_cold2, encoding="utf-8") as fh:
+        assert fh.read() == "KEEP SUFFIX 2\n"

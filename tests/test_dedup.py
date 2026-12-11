@@ -28,12 +28,17 @@ def test_held_dupes(tmp_path):
 
 def test_classify_version_pairs_accidental_vs_lineage(tmp_path):
     live = tmp_path / "live"
-    live.mkdir()
+    (live / ".git").mkdir(parents=True)
     (live / "same.md").write_text("v", encoding="utf-8")
     (live / "same (1).md").write_text("v", encoding="utf-8")       # accidental
     (live / "diff.md").write_text("A", encoding="utf-8")
     (live / "diff (1).md").write_text("B", encoding="utf-8")       # lineage
-    pairs = dedup.classify_version_pairs([str(live)])
+    # Non-Markdown and excluded dir must be ignored
+    (live / "code.py").write_text("x=1", encoding="utf-8")
+    (live / "code (1).py").write_text("x=2", encoding="utf-8")
+    (live / ".git" / "ref.md").write_text("r1", encoding="utf-8")
+    (live / ".git" / "ref (1).md").write_text("r2", encoding="utf-8")
+    pairs = dedup.classify_version_pairs(
+        [str(live)], exclude_globs=["**/.git/**"])
     kinds = {p["variant"].split("\\")[-1].split("/")[-1]: p["kind"] for p in pairs}
-    assert kinds["same (1).md"] == "accidental"
-    assert kinds["diff (1).md"] == "lineage"
+    assert kinds == {"same (1).md": "accidental", "diff (1).md": "lineage"}

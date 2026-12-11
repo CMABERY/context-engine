@@ -76,6 +76,49 @@ def test_pack_unknown_role(capsys):
     assert rc == 2
 
 
+def test_pack_invalid_max_admissibility_exits_2_and_uppercase_normalizes(tmp_path, capsys):
+    # REQ-SEC-01 Verification #3
+    rc_bad = main([
+        "pack", "--project", "P", "--role", "execution", "--task", "t",
+        "--max-admissibility", "publci",
+    ])
+    assert rc_bad == 2
+
+    rc_empty = main([
+        "pack", "--project", "P", "--role", "execution", "--task", "t",
+        "--max-admissibility", "",
+    ])
+    assert rc_empty == 2
+
+    out_file = tmp_path / "pub.md"
+    rc_upper = main([
+        "pack", "--project", "P", "--role", "execution", "--task", "t",
+        "--max-admissibility", "PUBLIC", "--out", str(out_file),
+    ])
+    assert rc_upper == 0
+    assert out_file.exists()
+
+    # Invalid project-config max_admissibility and valid project-config + invalid CLI override
+    bad_pcfg = tmp_path / "bad_pcfg.yml"
+    bad_pcfg.write_text(
+        "project: P\npacks:\n  defaults:\n    max_admissibility: publci\n",
+        encoding="utf-8",
+    )
+    assert main([
+        "pack", "--project-config", str(bad_pcfg), "--role", "execution", "--task", "t",
+    ]) == 2
+
+    good_pcfg = tmp_path / "good_pcfg.yml"
+    good_pcfg.write_text(
+        "project: P\npacks:\n  defaults:\n    max_admissibility: internal\n",
+        encoding="utf-8",
+    )
+    assert main([
+        "pack", "--project-config", str(good_pcfg), "--role", "execution", "--task", "t",
+        "--max-admissibility", "publci",
+    ]) == 2
+
+
 def test_delta_without_config_refuses(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # no discoverable config here
     rc = main(["delta"])

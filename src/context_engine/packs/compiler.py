@@ -1,23 +1,38 @@
 """Context-pack compiler.
 
 ``render_pack`` is a **pure** function: given role + task + already-retrieved hot
-(and optional cold) hits, it emits the markdown pack. It does no I/O, so it is
-unit-tested by injecting recall results — no backend required.
+(and optional cold) hits, it emits the markdown pack deterministically. It does
+no I/O, so it is unit-tested by injecting recall results — no backend required.
 
-``compile_pack`` is the thin orchestration: it runs recall (via the qmd adapter
-or an injected runner / pre-fetched results), applies the role's admissibility
-rules, then calls ``render_pack``.
-
-A pack always contains: objective, role, task, included hot artifacts, optional
-cold evidence, exclusions, assumptions, risks, verification requirements, and a
-next-action prompt.
+``compile_pack`` validates ``max_admissibility`` and role policy before recall,
+skips cold retrieval for hot-only roles, hydrates live recall hits directly from
+contained on-disk file bytes (computing full 64-character uppercase SHA-256
+digests, parsing LF/CRLF frontmatter or JSON admissibility, and inheriting the
+strictest label from citing Hot Tier artifacts onto Cold Tier hits), excludes
+unmapped/out-of-root/missing/malformed/unrecognized-label hits unconditionally,
+and reports excluded hits solely as combined per-tier aggregate counts.
 """
 from __future__ import annotations
 
-from typing import Optional
+import hashlib
+import json
+import os
+import re
+from typing import Any, Optional
 
-from ..models import EngineConfig, PackRequest, admissibility_rank, normalize_admissibility
+from ..models import (
+    ADMISSIBILITY_LEVELS,
+    EngineConfig,
+    PackRequest,
+    admissibility_rank,
+    validate_admissibility,
+)
+from ..utils.frontmatter import extract_raw_sha256s, parse_frontmatter
+from ..utils.paths import to_local
 from .templates import RoleSpec, get_role
+
+_SHA256_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 def _fmt_hits(hits: list[dict]) -> list[str]:
@@ -27,7 +42,7 @@ def _fmt_hits(hits: list[dict]) -> list[str]:
         score = h.get("score")
         sha = h.get("sha256")
         score_s = f" — score {score:.3f}" if isinstance(score, (int, float)) else ""
-        sha_s = f" — sha256 `{str(sha)[:16]}…`" if sha else ""
+        sha_s = f" — sha256 `{str(sha)}`" if sha else ""
         lines.append(f"- `{path}`{score_s}{sha_s}")
     return lines
 
@@ -37,26 +52,255 @@ def _section(title: str, body_lines: list[str]) -> str:
     return f"## {title}\n\n{body}\n"
 
 
-def _filter_by_admissibility(
-    hits: list[dict], max_admissibility: str,
-) -> tuple[list[dict], list[str]]:
-    allowed = admissibility_rank(max_admissibility)
+def _parse_optional_label(raw: Any) -> tuple[bool, Optional[str]]:
+    """Parse a hit or file admissibility label strictly.
+
+    Returns ``(ok, label)`` where:
+    * ``(True, None)`` means key absent or explicitly ``None`` (caller may default to
+      ``internal``).
+    * ``(True, level)`` means recognized level in ``ADMISSIBILITY_LEVELS``.
+    * ``(False, None)`` means unrecognized label (e.g. ``""``, unknown string, non-str),
+      which triggers unconditional exclusion under REQ-PCK-02B.
+    """
+    if raw is None:
+        return True, None
+    if not isinstance(raw, str):
+        return False, None
+    level = raw.strip().lower()
+    if level in ADMISSIBILITY_LEVELS:
+        return True, level
+    return False, None
+
+
+def resolve_locator(
+    locator: str,
+    collection_roots: dict[str, str],
+) -> Optional[str]:
+    """Resolve a recall locator to a real file contained under ``collection_roots``.
+
+    Returns ``None`` for empty/absolute locators, unmapped collections, ``..``
+    traversals, symlinks escaping the mapped root, or non-existent files.
+    """
+    if not isinstance(locator, str) or not locator.strip() or "\x00" in locator:
+        return None
+    clean = locator.strip()
+    for sep in ("?", "#"):
+        if sep in clean:
+            clean = clean[: clean.index(sep)]
+    if clean.startswith("qmd://"):
+        clean = clean[len("qmd://"):]
+    clean = clean.replace("\\", "/")
+    if not clean or clean.startswith("/") or _DRIVE_PREFIX_RE.match(clean):
+        return None
+    if "/" not in clean:
+        return None
+    collection, rel = clean.split("/", 1)
+    if not collection or not rel:
+        return None
+
+    root = collection_roots.get(collection)
+    if not root or "\x00" in root:
+        return None
+    try:
+        root_real = os.path.realpath(to_local(root))
+        if not os.path.isdir(root_real):
+            return None
+
+        candidate = os.path.join(root_real, *rel.split("/"))
+        cand_real = os.path.realpath(candidate)
+        common = os.path.commonpath([root_real, cand_real])
+        if common != root_real or cand_real == root_real:
+            return None
+        if not os.path.isfile(cand_real):
+            return None
+    except (ValueError, OSError):
+        return None
+    return cand_real
+
+
+def _read_and_parse_file(file_path: str) -> tuple[bool, Optional[str], Optional[str]]:
+    """Read file bytes once and return ``(ok, sha256_upper, own_label_or_none)``.
+
+    Returns ``(False, None, None)`` on unreadable files, malformed frontmatter
+    or malformed JSON, or unrecognized ``admissibility`` labels.
+    """
+    try:
+        with open(file_path, "rb") as fh:
+            raw_bytes = fh.read()
+    except OSError:
+        return False, None, None
+
+    sha256 = hashlib.sha256(raw_bytes).hexdigest().upper()
+    text = raw_bytes.decode("utf-8", errors="replace")
+
+    if file_path.lower().endswith(".json"):
+        try:
+            payload = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            return False, None, None
+        if not isinstance(payload, dict):
+            return False, None, None
+        ok_lbl, label = _parse_optional_label(payload.get("admissibility"))
+        if not ok_lbl:
+            return False, None, None
+        return True, sha256, label
+
+    fm = parse_frontmatter(text)
+    if not fm.valid:
+        return False, None, None
+    ok_lbl, label = _parse_optional_label(fm.data.get("admissibility"))
+    if not ok_lbl:
+        return False, None, None
+    return True, sha256, label
+
+
+def _scan_hot_citations(
+    hot_root: Optional[str],
+) -> tuple[bool, dict[str, str], set[str]]:
+    """Walk ``hot_root`` (excluding ``_inbox``) to build cold-inheritance metadata.
+
+    Returns ``(hot_root_available, digest_to_max_label, tainted_digests)``:
+    * Unconfigured or missing ``hot_root`` -> ``(False, {}, set())``.
+    * Malformed YAML frontmatter -> raw frontmatter scanned case-insensitively
+      for 64-hex digests, adding matches to ``tainted_digests`` (REQ-PCK-02C).
+    * Parsed hot artifact with unrecognized ``admissibility`` -> its cited
+      64-hex digests are added to ``tainted_digests`` (REQ-PCK-02C).
+    * Parsed hot artifact with absent/None ``admissibility`` contributes
+      ``"internal"`` to its cited digests (REQ-PCK-02A).
+    """
+    if not hot_root:
+        return False, {}, set()
+    root_local = to_local(hot_root)
+    if not os.path.isdir(root_local):
+        return False, {}, set()
+
+    max_labels: dict[str, str] = {}
+    tainted: set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(root_local):
+        dirnames[:] = sorted(d for d in dirnames if d != "_inbox")
+        for name in sorted(filenames):
+            if not name.lower().endswith(".md"):
+                continue
+            fpath = os.path.join(dirpath, name)
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+
+            fm = parse_frontmatter(text)
+            if not fm.valid:
+                tainted.update(extract_raw_sha256s(fm.raw_frontmatter))
+                continue
+
+            sources = fm.data.get("sources")
+            if not isinstance(sources, list) or not sources:
+                continue
+            cited: set[str] = set()
+            for entry in sources:
+                if not isinstance(entry, dict):
+                    continue
+                raw_sha = entry.get("sha256")
+                if isinstance(raw_sha, str) and _SHA256_RE.fullmatch(raw_sha.strip()):
+                    cited.add(raw_sha.strip().upper())
+            if not cited:
+                continue
+
+            ok_lbl, parsed_lbl = _parse_optional_label(fm.data.get("admissibility"))
+            if not ok_lbl:
+                tainted.update(cited)
+                continue
+
+            effective = parsed_lbl if parsed_lbl is not None else "internal"
+            eff_rank = admissibility_rank(effective)
+            for digest in cited:
+                prev = max_labels.get(digest)
+                if prev is None or eff_rank > admissibility_rank(prev):
+                    max_labels[digest] = effective
+
+    return True, max_labels, tainted
+
+
+def _hydrate_and_filter_live(
+    hits: list[dict],
+    *,
+    tier: str,
+    max_admissibility: str,
+    collection_roots: dict[str, str],
+    hot_citations: Optional[tuple[bool, dict[str, str], set[str]]] = None,
+) -> tuple[list[dict], int]:
+    """Hydrate live hits from disk bytes and enforce admissibility + fail-closed rules."""
+    allowed_rank = admissibility_rank(max_admissibility)
     included: list[dict] = []
-    exclusions: list[str] = []
-    max_level = normalize_admissibility(max_admissibility)
+    excluded_count = 0
+
+    hot_root_ok, digest_max_labels, tainted_digests = (
+        hot_citations if hot_citations is not None else (False, {}, set())
+    )
+
     for hit in hits:
-        raw_level = hit.get("admissibility")
-        if raw_level is None:
-            level = normalize_admissibility(None, default="internal")
-        else:
-            level = normalize_admissibility(str(raw_level), default="proprietary")
-        if admissibility_rank(level) <= allowed:
-            included.append(hit)
+        locator = str(hit.get("path", ""))
+        resolved = resolve_locator(locator, collection_roots)
+        if resolved is None:
+            excluded_count += 1
             continue
-        path = hit.get("path", "?")
-        exclusions.append(
-            f"Excluded `{path}` because admissibility {level} exceeds max {max_level}.")
-    return included, exclusions
+
+        ok_file, sha256, own_label = _read_and_parse_file(resolved)
+        if not ok_file or sha256 is None:
+            excluded_count += 1
+            continue
+
+        effective = own_label if own_label is not None else "internal"
+
+        if tier == "cold":
+            if not hot_root_ok or sha256 in tainted_digests:
+                excluded_count += 1
+                continue
+            inherited = digest_max_labels.get(sha256)
+            if inherited is not None and (
+                admissibility_rank(inherited) > admissibility_rank(effective)
+            ):
+                effective = inherited
+
+        if admissibility_rank(effective) > allowed_rank:
+            excluded_count += 1
+            continue
+
+        hydrated = dict(hit)
+        hydrated["sha256"] = sha256
+        hydrated["admissibility"] = effective
+        included.append(hydrated)
+
+    return included, excluded_count
+
+
+def _filter_injected_hits(
+    hits: list[dict], max_admissibility: str,
+) -> tuple[list[dict], int]:
+    """Filter pre-hydrated injected hits with fail-closed unrecognized-label handling."""
+    allowed_rank = admissibility_rank(max_admissibility)
+    included: list[dict] = []
+    excluded_count = 0
+
+    for hit in hits:
+        ok_lbl, parsed_lbl = _parse_optional_label(hit.get("admissibility"))
+        if not ok_lbl:
+            excluded_count += 1
+            continue
+        effective = parsed_lbl if parsed_lbl is not None else "internal"
+        if admissibility_rank(effective) <= allowed_rank:
+            included.append(hit)
+        else:
+            excluded_count += 1
+
+    return included, excluded_count
+
+
+def _redacted_exclusion_note(tier: str, count: int) -> list[str]:
+    if count <= 0:
+        return []
+    return [f"{count} {tier} hit(s) excluded by admissibility or hydration policy."]
 
 
 def render_pack(*, project: str, role: str, task: str, objective: str,
@@ -84,9 +328,9 @@ def render_pack(*, project: str, role: str, task: str, objective: str,
         _fmt_hits(hot) or ["_No hot artifacts surfaced for this task._"]))
 
     if spec.include_cold:
-        parts.append(_section(
-            f"Cold evidence ({len(cold)})",
-            _fmt_hits(cold) or ["_No cold evidence surfaced._"]))
+        cold_lines = [f"_Cold access: {spec.cold_reason}_", ""]
+        cold_lines.extend(_fmt_hits(cold) or ["_No cold evidence surfaced._"])
+        parts.append(_section(f"Cold evidence ({len(cold)})", cold_lines))
     else:
         parts.append(_section("Cold evidence", [
             f"_Omitted — {spec.cold_reason}_"]))
@@ -115,32 +359,64 @@ def compile_pack(request: PackRequest, *, config: Optional[EngineConfig] = None,
                  ) -> str:
     """Compile a context pack for ``request``.
 
-    ``recall_results`` (a ``{"hot": [...], "cold": [...], "weak_hot": bool}`` dict)
-    short-circuits retrieval — used by tests and callers that already have hits.
-    Otherwise recall runs via the qmd adapter using ``config.qmd`` and an optional
-    injected ``recall_runner``.
+    Validates ``request.max_admissibility`` and ``request.role`` prior to any
+    recall call. When ``recall_results`` is omitted, runs recall via the qmd
+    adapter (skipping cold recall when ``spec.include_cold`` is False) and
+    hydrates every live hit directly from on-disk bytes.
     """
     config = config or EngineConfig()
+    max_admissibility = validate_admissibility(request.max_admissibility)
     spec = get_role(request.role)
 
-    if recall_results is None:
+    is_live = recall_results is None
+    if is_live:
         from ..adapters import qmd as qmd_adapter
         recall_results = qmd_adapter.recall(
-            request.task, qmd=config.qmd, runner=recall_runner)
+            request.task,
+            qmd=config.qmd,
+            runner=recall_runner,
+            include_cold=spec.include_cold,
+        )
 
-    hot_hits, hot_exclusions = _filter_by_admissibility(
-        list(recall_results.get("hot", [])), request.max_admissibility)
-    cold_hits, cold_exclusions = _filter_by_admissibility(
-        list(recall_results.get("cold", [])), request.max_admissibility)
+    assert recall_results is not None
+    raw_hot = list(recall_results.get("hot", []))
+    raw_cold = list(recall_results.get("cold", [])) if spec.include_cold else []
+
+    if is_live:
+        collection_roots = dict(config.qmd.collection_roots)
+        hot_hits, hot_excluded = _hydrate_and_filter_live(
+            raw_hot,
+            tier="hot",
+            max_admissibility=max_admissibility,
+            collection_roots=collection_roots,
+        )
+        if spec.include_cold and raw_cold:
+            hot_citations = _scan_hot_citations(config.hot_root)
+            cold_hits, cold_excluded = _hydrate_and_filter_live(
+                raw_cold,
+                tier="cold",
+                max_admissibility=max_admissibility,
+                collection_roots=collection_roots,
+                hot_citations=hot_citations,
+            )
+        else:
+            cold_hits, cold_excluded = [], 0
+    else:
+        hot_hits, hot_excluded = _filter_injected_hits(raw_hot, max_admissibility)
+        if spec.include_cold:
+            cold_hits, cold_excluded = _filter_injected_hits(raw_cold, max_admissibility)
+        else:
+            cold_hits, cold_excluded = [], 0
+
     hot = hot_hits[: request.max_hot]
-    cold = (cold_hits[: request.max_cold] if spec.include_cold else [])
+    cold = cold_hits[: request.max_cold] if spec.include_cold else []
     weak_hot = bool(recall_results.get("weak_hot", False))
 
     exclusions = (
         list(spec.default_exclusions)
         + list(request.exclusions)
-        + hot_exclusions
-        + (cold_exclusions if spec.include_cold else [])
+        + _redacted_exclusion_note("hot", hot_excluded)
+        + (_redacted_exclusion_note("cold", cold_excluded) if spec.include_cold else [])
     )
     objective = request.objective or (
         f"Equip the {request.role} agent to act on the task using governed memory.")
